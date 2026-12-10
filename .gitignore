@@ -1,0 +1,25 @@
+# 本机缓存和测试数据
+/.temp/
+.superpowers/
+/.gocache/
+/.t/
+/.test-tmp/
+/.*-test-tmp/
+
+# 已确认的临时命令输出
+/0
+/1
+
+# 本机环境变量文件；示例文件可以提交
+.env
+.env.*
+!.env.example
+
+# 本机内部资料；不进入此仓库的版本历史
+/docs/superpowers/
+/docs/verification/
+/docs/private/
+/.claude/
+/CODE_REVIEW_*.md
+/AGENTS.md
+/框架.md

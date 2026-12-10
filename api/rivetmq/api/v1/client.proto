@@ -1,0 +1,62 @@
+syntax = "proto3";
+package rivetmq.api.v1;
+option go_package = "github.com/dong123444/RivetMQ/api/rivetmq/api/v1;apiv1";
+import "api/rivetmq/api/v1/common.proto";
+
+message PublishRequest { QueueTarget target = 1; MessageEnvelope envelope = 2; }
+message PublishResponse { OperationResult result = 1; }
+message PublishBatchRequest { repeated PublishRequest items = 1; }
+message PublishBatchResponse { repeated OperationResult results = 1; }
+message ClaimRequest { QueueTarget target = 1; uint32 max_messages = 2; uint32 wait_timeout_ms = 3; uint32 max_response_bytes = 4; }
+message Delivery {
+  EntryID entry_id = 1;
+  MessageEnvelope envelope = 2;
+  uint64 generation = 3;
+  uint32 delivery_count = 4;
+  bytes raw_token = 5;
+  uint64 lease_revision = 6;
+  uint64 lease_duration_nanos = 7;
+}
+message ClaimResponse { OperationResult result = 1; repeated Delivery deliveries = 2; uint32 required_bytes = 3; }
+message ACKRequest { QueueTarget target = 1; EntryID entry_id = 2; uint64 generation = 3; bytes raw_token = 4; }
+message ACKResponse { OperationResult result = 1; }
+message RenewRequest { QueueTarget target = 1; EntryID entry_id = 2; uint64 generation = 3; bytes raw_token = 4; uint64 expected_revision = 5; }
+message RenewResponse { OperationResult result = 1; }
+enum Disposition { DISPOSITION_UNSPECIFIED = 0; DISPOSITION_RETRYABLE = 1; DISPOSITION_PERMANENT = 2; }
+message NACKRequest { QueueTarget target = 1; EntryID entry_id = 2; uint64 generation = 3; bytes raw_token = 4; uint64 expected_revision = 5; Disposition disposition = 6; string reason = 7; }
+message NACKResponse { OperationResult result = 1; }
+message ACKBatchRequest { repeated ACKRequest items = 1; }
+message ACKBatchResponse { repeated OperationResult results = 1; }
+message RenewBatchRequest { repeated RenewRequest items = 1; }
+message RenewBatchResponse { repeated OperationResult results = 1; }
+message NACKBatchRequest { repeated NACKRequest items = 1; }
+message NACKBatchResponse { repeated OperationResult results = 1; }
+
+message GetDeliveryStatusRequest {
+  QueueTarget target = 1;
+  EntryID entry_id = 2;
+  uint64 generation = 3;
+  bytes raw_token = 4;
+}
+message GetDeliveryStatusResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  DeliveryState state = 3;
+  MatchingReceipts matching_receipts = 4;
+  uint64 lease_revision = 5;
+  uint64 lease_duration_nanos = 6;
+  uint32 delivery_count = 7;
+}
+
+service Client {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc PublishBatch(PublishBatchRequest) returns (PublishBatchResponse);
+  rpc Claim(ClaimRequest) returns (ClaimResponse);
+  rpc Renew(RenewRequest) returns (RenewResponse);
+  rpc ACK(ACKRequest) returns (ACKResponse);
+  rpc NACK(NACKRequest) returns (NACKResponse);
+  rpc AckBatch(ACKBatchRequest) returns (ACKBatchResponse);
+  rpc RenewBatch(RenewBatchRequest) returns (RenewBatchResponse);
+  rpc NackBatch(NACKBatchRequest) returns (NACKBatchResponse);
+  rpc GetDeliveryStatus(GetDeliveryStatusRequest) returns (GetDeliveryStatusResponse);
+}

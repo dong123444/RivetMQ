@@ -1,0 +1,25 @@
+<p>排障时先区分进程、控制面、数据分区和客户端四个层面。对写入结果 UNKNOWN，保留原 ActionID 或消息身份并查询，不要盲目重复写操作。接口语义见<a href="/docs/">文档索引</a>，部署步骤见<a href="/quickstart/">快速开始</a>。</p>
+<h2 id="connection-and-auth">连接、TLS 与认证失败</h2>
+<p>确认客户端使用发现返回的 Client/Admin 端点，服务证书 SAN 覆盖公布主机名且证书链受信。检查三个公共 listener 和节点间 RaftPlane 是否配置为各自正确的地址。认证失败时核对 Key 是否有效；权限拒绝时核对角色是否包含该方法所需权限。不要以关闭 TLS 校验或扩大权限作为首个排障动作。</p>
+<p>如果刚执行凭据或角色变更，使用原 ActionID 查询 enforcement 进度。PENDING 表示仍存在目标缺失；FENCED 表示旧代目标经围栏并完成 quorum 读取证明；STOPPED 表示实例提交真实停服事实。超时或客户端断连不等于变更失败或成功。</p>
+<h2 id="readiness-and-routing">未就绪或没有路由</h2>
+<p><code>/readyz</code> 检查节点管理启动登记、安装事实和 Meta 就绪，不代表具体队列或分区可服务。若进程健康但没有业务路由，使用 Admin 查询队列放置、节点状态及分区状态，再核对 DATA 授权、端点发现、实际 voter 配置和 quorum 观察。Controller-only 节点不处理消息。</p>
+<p>SDK 缓存路由失效时可重新发现拓扑；不要把暂时没有 Ready 分区解释为队列中没有任务。管理写入 UNKNOWN 时通过原 ActionID 查询操作进度。</p>
+<h2 id="backlog-and-retries">积压、重试与消息状态</h2>
+<p>积压可能来自消费者数量不足、handler 慢、租约续期/结算失败或分区路由不可用。先检查队列与分区状态、领取和 ACK/NACK 结果、deliveryCount 与错误日志。RivetMQ 提供至少一次投递，同一任务可能再次处理；消费者应实现业务幂等。SDK 对 UNKNOWN 发布不会自动重投。</p>
+<p>仪表板中的计数来自有限采集周期和已观测 Leader 样本。若指标缺失或过期，改用 Admin 的权威查询核实任务与审计状态。不要仅凭一条发布或 ACK applied 计数认定某个任务已完成。</p>
+<h2 id="order-webhook">订单 Webhook 重试、结算与核查</h2>
+<p>对订单 <code>order-1042</code> 的 Webhook 任务，业务消息 ID 为 <code>order-1042-webhook</code>。先确认 HTTP POST 是业务 Worker 发起，而非发布请求本身；记录接收方状态码、请求时间、Worker 日志和 deliveryCount。测试环境首次 503 应由 handler 返回普通错误，形成可重试 NACK；2xx 应返回 nil 并 ACK。检查队列策略的最大投递次数、延迟和终态行为，区分尚待重试与已进入死信。</p>
+<p>用原 Message.ID 调用 <code>LookupMessageIDs</code> 取得关联 EntryID，再用 <code>GetTask</code> 查询。等待重试可能看到 <code>TASK_STATE_RETRY_PENDING</code>，确认成功后为 <code>TASK_STATE_COMPLETED</code>，持续 503 且投递次数耗尽时为 <code>TASK_STATE_DLQ</code>。同时记录投递次数、handler 错误与 ACK/NACK 回执。HTTP 2xx 表示接收端返回成功，聚合的 ACK 指标也无法关联这条 Entry；用任务状态和业务侧记录一起核对。</p>
+<p>如果发布返回 <code>UNKNOWN</code>，SDK 不会自动重投。必须使用原业务消息 ID <code>order-1042-webhook</code> 查询关联 EntryID 并核对状态。查询暂未命中不证明原请求没有提交；保留该 ID，稍后再查，并按<a href="/docs/delivery/">投递与故障处理</a>中的不确定结果步骤处置。接收方需按幂等键去重，Worker 的本地副作用也需幂等。完整示例见<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>。</p>
+<h2 id="replica-lag">副本落后或替换停滞</h2>
+<p>分别比较分区的提交位置、应用位置和副本状态，并确认目标的实际 voter/learner 身份。learner 追赶未完成时，RF3 替换不会进入正式切换；旧节点离线可能使切换后清理停留在等待本机封口阶段。用原替换 ActionID 查询阶段，并确认多数派仍可达。不要手工删除旧副本数据或提升 learner。</p>
+<h2 id="diagnostic-checklist">可核查检查项</h2>
+<ul>
+<li>记录失败时间、RPC 方法、状态码、请求 ActionID/MessageID；脱敏 API Key 和消息正文。</li>
+<li>查看 <code>/healthz</code>、<code>/readyz</code>、Prometheus 抓取状态，并将每项解释为其实际覆盖范围。</li>
+<li>用 Admin 查询节点服务代次/授权、队列放置、分区进度及原操作回执。</li>
+<li>核对 TLS SAN、证书信任、listener 地址和节点目录登记绑定。</li>
+<li>检查 DataDir 所在卷余量、WAL/状态库/快照观测时间；快照不是异机备份。</li>
+</ul>
+<p>先了解<a href="/docs/clustering/">集群与副本</a>、<a href="/docs/security/">安全与授权</a>、<a href="/docs/observability/">可观测性</a>和<a href="/docs/maintenance/">维护边界</a>，再查看<a href="/community/">社区支持</a>交流可复现问题。</p>

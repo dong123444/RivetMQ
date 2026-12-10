@@ -1,0 +1,29 @@
+<p>本页说明如何从源码构建并启动节点。首次体验可以先按<a href="/quickstart/">快速开始</a>运行本机收发测试。平台要求见<a href="/releases/">版本与兼容性</a>。</p>
+
+<h2 id="build-from-source">从源码构建</h2>
+<p>下面的命令适用于 Windows 11 / amd64 和 Go 1.26.4。于源码根目录使用 PowerShell 执行：</p>
+<pre><code class="language-powershell">$env:GOTOOLCHAIN = 'local'
+New-Item -ItemType Directory -Force -Path '.temp/bin' | Out-Null
+go build -mod=readonly -p 1 -o .temp/bin/rivetmq-node.exe ./cmd/rivetmq-node</code></pre>
+<p>Linux amd64 在源码根目录构建：</p>
+<pre><code class="language-bash">mkdir -p .temp/bin
+CGO_ENABLED=0 go build -mod=readonly -o .temp/bin/rivetmq-node ./cmd/rivetmq-node</code></pre>
+<p>上述命令只构建 <code>rivetmq-node</code>。构建成功并不代表节点已初始化或其他操作系统已验证。更多开发环境与检查说明见<a href="/docs/">文档入口</a>。</p>
+
+<h2 id="platform-support">Windows 与 Linux 的环境要求</h2>
+<p><strong>Windows amd64：</strong>使用本地 NTFS。在 Windows 11 上用 PowerShell 构建节点、运行收发测试。</p>
+<p><strong>Linux amd64：</strong>节点使用 Linux 原生文件锁和持久化接口。数据目录和集成测试临时目录应位于本地 ext4；使用 WSL2 时，请选发行版自己的 Linux 文件系统。构建命令见上文，收发测试见<a href="/quickstart/">快速开始</a>。</p>
+
+<h2 id="start-and-stop">启动与停止</h2>
+<p>节点入口要求只读 bootstrap JSON 参数，位置参数和未知选项会被拒绝：</p>
+<pre><code class="language-powershell">.\.temp\bin\rivetmq-node.exe -bootstrap '.\node-a-bootstrap.json'</code></pre>
+<p>初始化全新集群的首个管理员时，可追加 <code>-bootstrap-security</code> 参数，指定包含凭据摘要和角色的 JSON 文件。Linux 上该文件只允许所有者访问。</p>
+<p>bootstrap 必须是 1 字节至 1 MiB 的普通文件，不能经过符号链接/reparse point；JSON 不接受重复或未知字段。启动后进程等待中断或 SIGTERM，再执行有 30 秒期限的关闭流程。请通过服务管理器或终端发送正常停止信号，不要把强制结束进程当作已验证的优雅停止方式。</p>
+
+<h2 id="troubleshoot-build">构建问题自查</h2>
+<ul>
+<li><code>go version</code> 确认当前终端实际使用的 Go；本指南使用 Go 1.26.4。</li>
+<li>确认从源码根目录执行命令，且输出目录可写。</li>
+<li>若 build 成功但启动失败，检查 bootstrap 文件路径、大小、JSON 字段拼写和 PEM 路径；配置要求见<a href="/docs/configuration/">节点配置参考</a>。</li>
+<li>不要把密钥、证书私钥、真实集群地址或本地私有路径贴入公开问题；使用脱敏错误和复现步骤，可到<a href="/community/">社区</a>讨论。</li>
+</ul>

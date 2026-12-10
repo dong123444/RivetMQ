@@ -1,0 +1,18 @@
+syntax = "proto3";
+package rivetmq.raftcmd.v1;
+option go_package = "github.com/dong123444/RivetMQ/api/rivetmq/raftcmd/v1;raftcmdv1";
+
+message Header { string key = 1; string value = 2; }
+message MessageEnvelope {
+  string message_id = 1;
+  string routing_key = 2;
+  string content_type = 3;
+  string correlation_id = 4;
+  uint64 business_version = 5;
+  repeated Header headers = 6;
+  bytes body = 7;
+  string produced_at = 8;
+  string trace_parent = 9;
+  string trace_state = 10;
+}
+

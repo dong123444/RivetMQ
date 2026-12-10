@@ -1,0 +1,138 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": false,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "各队列可领取任务（Leader 副本）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster_uid,queue_uid) (rivetmq_queue_tasks{state=\"available\"} and on(cluster_uid,node_uid,queue_uid,partition_uid) (rivetmq_partition_leader == 1))",
+          "range": true,
+          "editorMode": "code",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "各队列租约中任务（Leader 副本）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster_uid,queue_uid) (rivetmq_queue_tasks{state=\"leased\"} and on(cluster_uid,node_uid,queue_uid,partition_uid) (rivetmq_partition_leader == 1))",
+          "range": true,
+          "editorMode": "code",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "最老任务年龄（当前Unknown，预留）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (queue_uid) (rivetmq_queue_oldest_age_seconds)",
+          "range": true,
+          "editorMode": "code",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ],
+      "description": "当前没有可靠的年龄事实来源，不导出序列；空图不能解释为0秒。"
+    },
+    {
+      "id": 4.0,
+      "type": "timeseries",
+      "title": "六态任务计数（已登记分区的Leader样本）",
+      "description": "逐分区本地读取样本，15秒到期；跨分区并非同一时刻的权威快照，缺失分区会使结果不完整。",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8.0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (cluster_uid,queue_uid,state) (rivetmq_queue_tasks and on(cluster_uid,node_uid,queue_uid,partition_uid) (rivetmq_partition_leader == 1))",
+          "range": true,
+          "editorMode": "code",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": [
+    "rivetmq",
+    "queues"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Queue Overview",
+  "uid": "queue-overview",
+  "version": 1
+}

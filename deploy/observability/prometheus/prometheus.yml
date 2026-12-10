@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+scrape_configs:
+  - job_name: rivetmq
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /run/rivetmq/metrics-api-key
+    tls_config:
+      ca_file: /run/rivetmq/ca.pem
+      server_name: node-a.rivetmq.internal
+      min_version: TLS13
+    static_configs:
+      - targets: ["host.docker.internal:8082"]

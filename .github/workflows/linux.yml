@@ -1,0 +1,48 @@
+name: Linux amd64
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux amd64 (${{ matrix.mode }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, race]
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.4'
+      - name: Prepare local ext4 test directory
+        run: |
+          rivet_tmp=$(mktemp -d /tmp/rivetmq-ci.XXXXXX)
+          test "$(findmnt -n -o FSTYPE -T "$rivet_tmp")" = ext4
+          echo "TMPDIR=$rivet_tmp" >> "$GITHUB_ENV"
+      - name: Build and vet
+        if: matrix.mode == 'normal'
+        run: |
+          CGO_ENABLED=0 go build -mod=readonly ./...
+          go vet -mod=readonly ./...
+      - name: Test
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          if [[ "$MODE" == race ]]; then
+            go test -mod=readonly -race -p 1 -count=1 -timeout 65m ./...
+          else
+            go test -mod=readonly -p 1 -count=1 -timeout 65m ./...
+          fi

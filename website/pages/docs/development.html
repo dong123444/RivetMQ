@@ -1,0 +1,26 @@
+<p>本页供希望检查源码、协议或提交改动的开发者使用。RivetMQ 2.0 支持 Windows amd64（本地 NTFS）和 Linux amd64（本地 ext4）。运行环境与版本兼容性见<a href="/releases/">版本与兼容性</a>。</p>
+
+<h2 id="source-layout">源码结构</h2>
+<ul>
+<li><code>api/rivetmq/api/v1/</code>：公开 Proto 与生成文件。</li>
+<li><code>client/</code>、<code>rpcclient/</code>：Go SDK 与 RPC 适配。</li>
+<li><code>internal/</code>：Broker 内部实现，不作为应用导入接口。</li>
+<li><code>cmd/rivetmq-node/</code>：节点程序入口。</li>
+<li><code>scripts/</code>：协议生成和辅助验证脚本。</li>
+</ul>
+
+<h2 id="local-checks">本地检查</h2>
+<p>安装与项目要求匹配的 Go 工具链后，从源码根目录运行定向检查。测试编译环境、临时目录和端口应符合本机条件；跨平台构建成功不代表运行语义已验证。</p>
+<pre><code>go version
+go vet -mod=readonly -p 1 ./...
+go test -mod=readonly -p 1 ./client/... -count=1</code></pre>
+<p>运行 <code>go test -race</code> 需要启用 cgo，并安装适用于本机的 C 编译器。</p>
+
+<h2 id="proto-generation">Proto 生成</h2>
+<p>源码包含 Proto 定义和生成结果。只有修改接口或检查生成一致性时才需要 protoc 及固定版本插件。生成检查脚本为 <code>scripts/generate-api.ps1 -Check</code>；具体版本和准备步骤以<a href="/docs/">文档入口</a>中的开发指南为准。生成输出应与 Proto 一并审查。</p>
+
+<h2 id="safe-examples">安全审查示例</h2>
+<p>示例只使用占位域名和变量，不提交 API Key、私钥或运行数据库。真实应用应验证节点证书、使用独立秘密管理方式，并避免把消息正文、API Key 或租约信息写入日志。不要将公共端点示例视作可直接部署的生产配置。</p>
+
+<h2 id="reporting-issues">报告问题</h2>
+<p>报告问题时提供可复现步骤、相关公共 API 方法、观察到的 Outcome、RPC 状态码及脱敏日志。不要附加真实凭据、私钥、消息正文或生产集群身份。需要讨论使用方式时可访问<a href="/community/">社区</a>。</p>

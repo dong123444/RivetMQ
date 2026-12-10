@@ -1,0 +1,341 @@
+package rpcclient
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	hardMaxInflight      = 64
+	hardMaxRequestBytes  = 4 << 20
+	hardMaxResponseBytes = 4 << 20
+	hardMaxMetadataBytes = 16 << 10
+	hardMaxRPCTimeout    = 2 * time.Minute
+)
+
+// Config 只容许显式 TLS endpoint 和有限的每调用资源预算。
+type Config struct {
+	Endpoint    string
+	TLS         *tls.Config
+	APIKey      string
+	MaxInflight int
+	Timeout     time.Duration
+	// MaxRequestBytes 限制 protobuf 编码请求体，不含 gRPC 五字节帧头。
+	MaxRequestBytes int
+	// MaxResponseBytes 限制 protobuf 编码响应体，不含 gRPC 五字节帧头。
+	MaxResponseBytes int
+	// MaxMetadataBytes 限制 HTTP/2 请求或响应 header list。
+	MaxMetadataBytes int
+}
+
+// String 隐去 API Key，避免配置意外写入日志。
+func (c Config) String() string {
+	return fmt.Sprintf("Config{Endpoint:%q APIKey:[REDACTED] MaxInflight:%d Timeout:%s MaxRequestBytes:%d MaxResponseBytes:%d MaxMetadataBytes:%d}", c.Endpoint, c.MaxInflight, c.Timeout, c.MaxRequestBytes, c.MaxResponseBytes, c.MaxMetadataBytes)
+}
+
+// GoString 为 %#v 提供同样脱敏的展示。
+func (c Config) GoString() string { return c.String() }
+
+// MarshalJSON 只输出非机密配置字段。
+func (c Config) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Endpoint         string `json:"endpoint"`
+		MaxInflight      int    `json:"max_inflight"`
+		TimeoutNanos     int64  `json:"timeout_nanos"`
+		MaxRequestBytes  int    `json:"max_request_bytes"`
+		MaxResponseBytes int    `json:"max_response_bytes"`
+		MaxMetadataBytes int    `json:"max_metadata_bytes"`
+	}{c.Endpoint, c.MaxInflight, int64(c.Timeout), c.MaxRequestBytes, c.MaxResponseBytes, c.MaxMetadataBytes})
+}
+
+// Conn 为生成的 unary stub 提供 ClientConnInterface，并为每次调用建立独立连接。
+type Conn struct {
+	config Config
+	target *url.URL
+	tls    *tls.Config
+
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	gate    chan struct{}
+
+	mu        sync.Mutex
+	closing   bool
+	active    map[net.Conn]struct{}
+	inflight  sync.WaitGroup
+	closeDone chan struct{}
+}
+
+var _ grpc.ClientConnInterface = (*Conn)(nil)
+
+// New 验证 TLS endpoint 与可收紧的资源预算，不会在构造阶段建立连接。
+func New(config Config) (*Conn, error) {
+	target, err := parseEndpoint(config.Endpoint)
+	if err != nil || config.TLS == nil || config.TLS.InsecureSkipVerify || config.TLS.MinVersion != tls.VersionTLS13 || config.TLS.MaxVersion != 0 && config.TLS.MaxVersion < tls.VersionTLS13 {
+		return nil, fmt.Errorf("rpcclient: 无效的 TLS endpoint 或 TLS 配置")
+	}
+	if !validAPIKey(config.APIKey) || config.MaxInflight <= 0 || config.MaxInflight > hardMaxInflight || config.Timeout <= 0 || config.Timeout > hardMaxRPCTimeout {
+		return nil, fmt.Errorf("rpcclient: 超出调用预算或 API Key 格式无效")
+	}
+	if !bounded(config.MaxRequestBytes, hardMaxRequestBytes) || !bounded(config.MaxResponseBytes, hardMaxResponseBytes) || !bounded(config.MaxMetadataBytes, hardMaxMetadataBytes) {
+		return nil, fmt.Errorf("rpcclient: 超出字节预算")
+	}
+	config.MaxRequestBytes = defaulted(config.MaxRequestBytes, hardMaxRequestBytes)
+	config.MaxResponseBytes = defaulted(config.MaxResponseBytes, hardMaxResponseBytes)
+	config.MaxMetadataBytes = defaulted(config.MaxMetadataBytes, hardMaxMetadataBytes)
+	baseCtx, cancel := context.WithCancel(context.Background())
+	tlsConfig := config.TLS.Clone()
+	if config.TLS.RootCAs != nil {
+		// RootCAs 是可变的证书池；复制后与调用方配置隔离。
+		tlsConfig.RootCAs = config.TLS.RootCAs.Clone()
+	}
+	if tlsConfig.ServerName != "" && !strings.EqualFold(tlsConfig.ServerName, target.Hostname()) {
+		cancel()
+		return nil, fmt.Errorf("rpcclient: TLS ServerName 必须匹配 endpoint hostname")
+	}
+	tlsConfig.ServerName = target.Hostname()
+	tlsConfig.MinVersion = tls.VersionTLS13
+	tlsConfig.NextProtos = []string{"h2"}
+	return &Conn{
+		config: config, target: target, tls: tlsConfig, baseCtx: baseCtx, cancel: cancel,
+		gate: make(chan struct{}, config.MaxInflight), active: make(map[net.Conn]struct{}), closeDone: make(chan struct{}),
+	}, nil
+}
+
+func defaulted(value, fallback int) int {
+	if value == 0 {
+		return fallback
+	}
+	return value
+}
+
+func bounded(value, hard int) bool { return value >= 0 && (value == 0 || value <= hard) }
+
+func parseEndpoint(endpoint string) (*url.URL, error) {
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" || parsed.ForceQuery {
+		return nil, ErrInvalidArgument
+	}
+	host, port, err := net.SplitHostPort(parsed.Host)
+	if err != nil || host == "" || port == "" {
+		return nil, ErrInvalidArgument
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber <= 0 || portNumber > 65535 {
+		return nil, ErrInvalidArgument
+	}
+	return parsed, nil
+}
+
+func validAPIKey(key string) bool {
+	if key == "" || len(key) > hardMaxMetadataBytes/2 {
+		return false
+	}
+	for _, value := range key {
+		if value < 0x21 || value > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// String 隐去连接内的身份材料。
+func (c *Conn) String() string {
+	if c == nil {
+		return "Conn<nil>"
+	}
+	return "Conn{" + c.config.String() + "}"
+}
+
+// GoString 提供连接的脱敏 %#v 表示。
+func (c *Conn) GoString() string { return c.String() }
+
+// MarshalJSON 复用脱敏后的配置展示。
+func (c *Conn) MarshalJSON() ([]byte, error) {
+	if c == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(c.config)
+}
+
+// Invoke 执行一次且仅一次 gRPC unary HTTP/2 RoundTrip。
+func (c *Conn) Invoke(ctx context.Context, method string, args any, reply any, _ ...grpc.CallOption) error {
+	if c == nil {
+		return ErrClosed
+	}
+	if ctx == nil {
+		return ErrInvalidArgument
+	}
+	requestMessage, ok := args.(proto.Message)
+	if !ok || isNilMessage(requestMessage) || !validMethod(method) {
+		return ErrInvalidArgument
+	}
+	responseMessage, ok := reply.(proto.Message)
+	if !ok || isNilMessage(responseMessage) {
+		return ErrInvalidArgument
+	}
+	encoded, err := proto.Marshal(requestMessage)
+	if err != nil {
+		return ErrInvalidArgument
+	}
+	if len(encoded) > c.config.MaxRequestBytes {
+		return ErrInvalidArgument
+	}
+	frame := marshalFrame(encoded)
+	if requestMetadataSize(c.target, method, c.config.APIKey, ctx) > c.config.MaxMetadataBytes {
+		return ErrInvalidArgument
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, c.config.Timeout)
+	stopBase := context.AfterFunc(c.baseCtx, cancel)
+	defer func() {
+		stopBase()
+		cancel()
+	}()
+	if err := callCtx.Err(); err != nil {
+		if errors.Is(c.baseCtx.Err(), context.Canceled) {
+			return ErrClosed
+		}
+		return fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	select {
+	case c.gate <- struct{}{}:
+		c.inflight.Add(1)
+	default:
+		c.mu.Unlock()
+		return ErrOverloaded
+	}
+	c.mu.Unlock()
+	defer func() {
+		<-c.gate
+		c.inflight.Done()
+	}()
+
+	if err := callCtx.Err(); err != nil {
+		if errors.Is(c.baseCtx.Err(), context.Canceled) {
+			return ErrClosed
+		}
+		return fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+	netConn, err := (&net.Dialer{Timeout: c.config.Timeout}).DialContext(callCtx, "tcp", c.target.Host)
+	if err != nil {
+		return ErrNotSent
+	}
+	if !c.registerActive(netConn) {
+		_ = netConn.Close()
+		return ErrClosed
+	}
+	stopClose := context.AfterFunc(callCtx, func() { _ = netConn.Close() })
+	defer func() {
+		stopClose()
+		_ = netConn.Close()
+		c.unregisterActive(netConn)
+	}()
+
+	tlsConn := tls.Client(netConn, c.tls.Clone())
+	if err := tlsConn.HandshakeContext(callCtx); err != nil {
+		return ErrNotSent
+	}
+	state := tlsConn.ConnectionState()
+	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "h2" || !state.NegotiatedProtocolIsMutual {
+		return ErrNotSent
+	}
+	if err := callCtx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+
+	return c.roundTripOnce(callCtx, tlsConn, method, frame, responseMessage)
+}
+
+func (c *Conn) registerActive(conn net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.active[conn] = struct{}{}
+	return true
+}
+
+func (c *Conn) unregisterActive(conn net.Conn) {
+	c.mu.Lock()
+	delete(c.active, conn)
+	c.mu.Unlock()
+}
+
+func isNilMessage(message proto.Message) bool {
+	if message == nil {
+		return true
+	}
+	value := reflect.ValueOf(message)
+	return value.Kind() == reflect.Pointer && value.IsNil()
+}
+
+func validMethod(method string) bool {
+	if len(method) < 4 || method[0] != '/' || strings.Count(method[1:], "/") != 1 {
+		return false
+	}
+	for _, value := range method {
+		if value <= 0x20 || value == 0x7f || value == '?' || value == '#' || value == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// NewStream 明确拒绝非 unary 调用。
+func (c *Conn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, ErrUnsupported
+}
+
+// CloseContext 封闭新调用、取消并关闭实际连接，再等待所有 Invoke 退出。
+func (c *Conn) CloseContext(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		return ErrInvalidArgument
+	}
+	c.mu.Lock()
+	if !c.closing {
+		c.closing = true
+		c.cancel()
+		for conn := range c.active {
+			_ = conn.Close()
+		}
+		go func() {
+			c.inflight.Wait()
+			close(c.closeDone)
+		}()
+	}
+	done := c.closeDone
+	c.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close 阻塞直到所有实际 Invoke 退出。
+func (c *Conn) Close() error {
+	return c.CloseContext(context.Background())
+}

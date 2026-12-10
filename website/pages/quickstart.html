@@ -1,0 +1,22 @@
+<h2 id="prerequisites">准备源码和环境</h2>
+<p>RivetMQ 由个人开发维护。官网和项目演示共用一台配置有限的服务器，建议在自己的电脑或服务器上部署试用，压测也请使用自己的实例。</p>
+<p>使用 RivetMQ 2.0 源码和 Go 1.26.4。在 Windows amd64 上，将 <code>TEMP</code> 和 <code>TMP</code> 指向可写、路径较短的本地 NTFS 目录。Linux amd64 上，测试临时目录应位于本地 ext4；WSL2 用户可使用发行版内的 ext4 目录。</p>
+<p>可以<a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/2.0.zip">下载 2.0 源码 ZIP</a>，解压后在 <code>RivetMQ-2.0</code> 中打开终端。使用 Git 的读者可以执行下面的命令。</p>
+<pre><code class="language-sh">git clone -b 2.0 --depth 1 https://github.com/dong123444/RivetMQ.git
+cd RivetMQ
+go version</code></pre>
+<h2 id="first-task">运行本机收发测试</h2>
+<p>在含 <code>go.mod</code> 的目录执行下面的命令。测试会准备临时证书、启动节点、创建队列，再通过 TLS 调用 Go SDK。首次运行需要下载 Go 模块。</p>
+<pre><code class="language-sh">go test -mod=readonly -count=1 -v -run '^TestPublicEnrollmentAutomaticService$' ./internal/node</code></pre>
+<p>在 Raft 日志之间可以看到以下输出。第一行表示发布已确认。消费函数收到并核对同一条消息，管理接口查到任务已完成后，才会出现第二行。</p>
+<pre><code class="language-text">SDK明确提交消息 enrolled-data-message
+SDK消息完成并排空 enrolled-data-message
+…
+PASS</code></pre>
+<p>测试还会重新打开数据节点，发送第二条消息 <code>enrolled-data-after-reopen</code>。测试结束后节点随之关闭。</p>
+<h2 id="when-it-fails">没有看到 PASS？</h2>
+<ul><li><code>go.mod file not found</code>：先进入克隆下来的 RivetMQ 目录。</li>
+<li>持久化目录检查失败时，核对临时目录所在卷。Linux 用户可执行 <code>findmnt -T "${TMPDIR:-/tmp}"</code> 查看文件系统类型。</li>
+<li>看到 <code>no tests to run</code> 时，核对测试名称和源码版本。需要帮助可将首条失败日志和 RivetMQ 版本号发到<a href="/community/#report">反馈邮箱</a>。</li></ul>
+<h2 id="next-step">接入自己的程序</h2>
+<p>要持续收发任务，先<a href="/docs/install/">部署自己的集群</a>，或向已有集群的管理员获取队列、地址、CA 和 API Key，再按<a href="/docs/sdk/#install-and-connect">连接配置</a>创建客户端。<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>展示了如何编写 Worker 并观察失败重试。</p>

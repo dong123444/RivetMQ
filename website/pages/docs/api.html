@@ -1,0 +1,29 @@
+<p>公共服务以 Protocol Buffers 定义并通过 gRPC 提供 Client 与 Admin API。正式契约位于 <code>api/rivetmq/api/v1/</code> 的 <code>client.proto</code> 和 <code>admin.proto</code>。公共 listener 的配置见<a href="/docs/configuration/#public-listeners-and-tls">配置参考</a>。</p>
+
+<h2 id="services-and-auth">服务与认证</h2>
+<p>Client 服务处理发布、领取、ACK/NACK、续租和投递状态查询。Admin 服务覆盖队列管理、任务查询、死信操作及集群管理。请求使用 <code>Authorization: Bearer &lt;API Key&gt;</code>；客户端 metadata 不能改变服务端为方法指定的 DATA 或 MANAGEMENT 用途。未知方法会被拒绝。</p>
+
+<h2 id="results-and-status">业务结果与传输状态</h2>
+<p>RPC 状态码与业务结果是不同层次。认证失败可返回 Unauthenticated，权限拒绝可返回 PermissionDenied，服务未就绪可返回 Unavailable，容量不足可返回 ResourceExhausted。已经接纳的写请求若响应丢失，调用方仍可能无法确定业务结果；此时必须保留 UNKNOWN，不要只依据网络错误重投。</p>
+<p>SDK 的四种 Outcome 反映证据而非业务成功概率：NotSent 表示调用前失败，KnownApplied 与 KnownRejected 需要有效回执，Unknown 表示请求可能已经接纳或提交。详情及查证方式见<a href="/docs/delivery/">投递与故障处理</a>。</p>
+
+<h2 id="core-methods">方法索引</h2>
+<table>
+  <thead><tr><th scope="col">服务及用途</th><th scope="col">方法</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">Client · DATA<br>发布与领取</th><td><code>Publish</code>、<code>PublishBatch</code>、<code>Claim</code>。</td></tr>
+    <tr><th scope="row">Client · DATA<br>处理租约</th><td><code>Renew</code>、<code>ACK</code>、<code>NACK</code>、<code>RenewBatch</code>、<code>AckBatch</code>、<code>NackBatch</code>、<code>GetDeliveryStatus</code>。</td></tr>
+    <tr><th scope="row">Admin · DATA<br>任务与审计</th><td><code>GetTask</code>、<code>LookupMessageIDs</code>、<code>ListTerminal</code>、<code>ListAudit</code>、<code>GetAdminAction</code>、<code>Redrive</code>、<code>ForceRedrive</code>、<code>Discard</code>。</td></tr>
+    <tr><th scope="row">Admin · MANAGEMENT<br>队列或节点变更</th><td><code>CreateQueue</code>、<code>UpdateQueuePolicy</code>、<code>EnrollDataNode</code>、<code>BeginReplicaReplacement</code>。</td></tr>
+    <tr><th scope="row">Admin · MANAGEMENT<br>角色与凭据</th><td><code>UpsertRole</code>、<code>CreateCredential</code>、<code>RevokeCredential</code>、<code>ReplaceCredentialRoles</code>。</td></tr>
+    <tr><th scope="row">Admin · MANAGEMENT<br>盘点与状态</th><td><code>DescribeCluster</code>、<code>DescribeQueue</code>、<code>GetPartitionStatus</code>、<code>GetQueueStatus</code>、<code>GetNodeStatus</code>、<code>GetMetaFormatSupport</code>。</td></tr>
+    <tr><th scope="row">Admin · MANAGEMENT<br>动作与进度</th><td><code>GetMetaAction</code>、<code>GetMetaAudit</code>、<code>GetOperation</code>、<code>GetEnforcementStatus</code>、<code>GetPolicyRolloutStatus</code>。</td></tr>
+  </tbody>
+</table>
+<p><code>GetOperation</code> 查询 Meta 管理动作的原始回执与当前进度。Data 管理动作使用 <code>GetAdminAction</code>。Go 方法的大小写可能与线上 RPC 不同，例如 Go 的 <code>Delivery.Ack</code> 对应协议的 <code>ACK</code>。</p>
+
+<h2 id="query-boundaries">查询边界</h2>
+<p>管理状态或运维摘要不等同于读取任务正文。队列处于 ACTIVE 或节点处于已登记状态，不保证每个分区已有完整 DATA 服务条件。查询暂未找到任务，也不能证明在途写操作稍后不会提交。API 只保证各方法定义的查询语义；除文档明确说明外，不应假设跨分区原子性、跨外部系统事务或自动去重。</p>
+
+<h2 id="schema-evolution">协议定义与生成文件</h2>
+<p>源码包含 <code>.proto</code> 定义和生成的 Go 文件。普通使用可依赖现有生成文件；修改协议时应按<a href="/docs/development/">开发指南</a>固定的工具链重新生成并检查差异。客户端与节点使用相同版本的协议定义。升级前请查看<a href="/releases/">版本与兼容性</a>。</p>

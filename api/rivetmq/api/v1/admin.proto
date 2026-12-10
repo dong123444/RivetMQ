@@ -1,0 +1,514 @@
+syntax = "proto3";
+package rivetmq.api.v1;
+option go_package = "github.com/dong123444/RivetMQ/api/rivetmq/api/v1;apiv1";
+import "api/rivetmq/api/v1/common.proto";
+
+message DescribeClusterRequest { string cluster_uid = 1; }
+message DescribeQueueRequest { string cluster_uid = 1; string queue_uid = 2; string name = 3; }
+// NodeAttributes 是持久角色和故障域声明，不构成实时健康或数据承载资格。
+// source 只允许 INITIAL_CATALOG 或 CONTROL_CATALOG；NodeEndpoint.attributes 缺省表示属性未知。
+message NodeAttributes { bool controller = 1; bool data = 2; string fault_domain = 3; string source = 4; }
+message NodeEndpoint { string node_uid = 1; string client = 2; string admin = 3; string raft = 4; string declared_state = 5; uint64 revision = 6; NodeAttributes attributes = 7; }
+message Replica { string node_uid = 1; uint64 replica_id = 2; }
+message LeaderHint { string node_uid = 1; string client_endpoint = 2; uint64 observed_term = 3; }
+message PartitionDescription {
+  string partition_uid = 1;
+  string owner_group_uid = 2;
+  uint64 placement_epoch = 3;
+  string desired_state = 4;
+  repeated Replica desired_replicas = 5;
+  repeated Replica actual_voters = 6;
+  repeated Replica actual_learners = 7;
+  Observation observation = 8;
+  LeaderHint leader_hint = 9;
+  // 权威 QueueDefinition.Partitions 中的零基序位，按 definition_revision 解释。
+  uint32 partition_index = 10;
+  // 联合配置的旧voter集合；不与当前voter集合混并。
+  repeated Replica actual_outgoing_voters = 11;
+}
+message DescribeClusterResponse {
+  string cluster_uid = 1;
+  string meta_group_uid = 2;
+  repeated NodeEndpoint nodes = 3;
+  Observation observation = 4;
+  // 当前 Meta leader 的节点身份提示，仅能由权威 Meta 观察填充。
+  string meta_leader_node_uid = 5;
+  // 已登记且权威的 Meta leader Admin TLS endpoint；无证据时留空。
+  string meta_leader_admin_endpoint = 6;
+  uint64 meta_leader_term = 7;
+}
+message DescribeQueueResponse {
+  string cluster_uid = 1;
+  string queue_uid = 2;
+  string name = 3;
+  uint64 definition_revision = 4;
+  uint64 lifecycle_epoch = 5;
+  string declared_mode = 6;
+  uint32 rf = 7;
+  repeated PartitionDescription partitions = 8;
+  repeated NodeEndpoint nodes = 9;
+  Observation observation = 10;
+}
+
+message TerminalSummary {
+  string owner_group_uid = 1;
+  uint64 sequence = 2;
+  EntryID entry_id = 3;
+  uint64 generation = 4;
+  TaskState state = 5;
+  Position source_position = 6;
+  OperationResult first_result = 7;
+}
+
+message AuditSummary {
+  AuditID audit_id = 1;
+  uint64 sequence = 2;
+  string principal = 3;
+  string reason = 4;
+  string operation = 5;
+  EntryID entry_id = 6;
+  uint64 generation = 7;
+  TaskState before_state = 8;
+  TaskState after_state = 9;
+  bool target_found = 10;
+  OperationResult result = 11;
+}
+
+message AdminActionSummary {
+  string owner_group_uid = 1;
+  string action_id = 2;
+  uint64 sequence = 3;
+  AuditID audit_id = 4;
+  uint64 audit_sequence = 5;
+  OperationResult first_result = 6;
+}
+
+message GetTaskRequest {
+  QueueTarget target = 1;
+  Consistency consistency = 2;
+  EntryID entry_id = 3;
+}
+message GetTaskResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  QueryOutcome outcome = 3;
+  TaskSummary task = 4;
+  QueryPage page = 5;
+  uint64 required_bytes = 6;
+}
+
+message LookupMessageIDsRequest {
+  QueueTarget target = 1;
+  Consistency consistency = 2;
+  string message_id = 3;
+  uint32 limit = 4;
+  bytes cursor = 5;
+}
+message LookupMessageIDsResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  QueryOutcome outcome = 3;
+  repeated TaskSummary items = 4;
+  QueryPage page = 5;
+  uint64 required_bytes = 6;
+}
+
+message ListTerminalRequest {
+  QueueTarget target = 1;
+  Consistency consistency = 2;
+  uint64 after_sequence = 3;
+  uint32 limit = 4;
+  bytes cursor = 5;
+}
+message ListTerminalResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  QueryOutcome outcome = 3;
+  repeated TerminalSummary items = 4;
+  QueryPage page = 5;
+  uint64 required_bytes = 6;
+}
+
+message ListAuditRequest {
+  QueueTarget target = 1;
+  Consistency consistency = 2;
+  uint64 after_sequence = 3;
+  uint32 limit = 4;
+  bytes cursor = 5;
+}
+message ListAuditResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  QueryOutcome outcome = 3;
+  repeated AuditSummary items = 4;
+  QueryPage page = 5;
+  uint64 required_bytes = 6;
+}
+
+message GetAdminActionRequest {
+  QueueTarget target = 1;
+  Consistency consistency = 2;
+  string action_id = 3;
+}
+message GetAdminActionResponse {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  QueryOutcome outcome = 3;
+  AdminActionSummary action = 4;
+  QueryPage page = 5;
+  uint64 required_bytes = 6;
+}
+
+// 写管理请求全部采用显式字段和 action fence；不提供通用 command 类型。
+message QueuePartitionPlan {
+  string partition_uid = 1;
+  string owner_group_uid = 2;
+  repeated Replica replicas = 3;
+}
+message CreateQueueRequest {
+  string cluster_uid = 1;
+  string queue_uid = 2;
+  string name = 3;
+  uint32 rf = 4;
+  bool dev_single_replica = 5;
+  TaskPolicy policy = 6;
+  repeated QueuePartitionPlan partitions = 7;
+  string action_id = 8;
+  string reason = 9;
+}
+message CreateQueueResponse { AdminOperationResult result = 1; }
+
+// 登记只声明DATA节点；接纳结果不等于当前服务就绪。
+message EnrollDataNodeRequest {
+  string cluster_uid = 1;
+  string action_id = 2;
+  string reason = 3;
+  string node_uid = 4;
+  string client_endpoint = 5;
+  string admin_endpoint = 6;
+  string raft_endpoint = 7;
+  string certificate_san = 8;
+  bytes certificate_fingerprint = 9;
+  string fault_domain = 10;
+}
+message EnrollDataNodeResponse { AdminOperationResult result = 1; }
+
+message UpdateQueuePolicyRequest {
+  string cluster_uid = 1;
+  string queue_uid = 2;
+  uint64 expected_revision = 3;
+  TaskPolicy policy = 4;
+  string action_id = 5;
+  string reason = 6;
+}
+message UpdateQueuePolicyResponse { AdminOperationResult result = 1; AdminWorkflowStatus rollout = 2; }
+
+message BeginReplicaReplacementRequest {
+  QueueTarget target = 1;
+  string owner_group_uid = 2;
+  uint64 expected_queue_revision = 3;
+  uint64 expected_lifecycle_epoch = 4;
+  string old_node_uid = 5;
+  uint64 old_replica_id = 6;
+  string target_node_uid = 7;
+  uint64 expected_target_node_revision = 8;
+  uint64 target_replica_id = 9;
+  bytes attempt_id = 10;
+  string action_id = 11;
+  string reason = 12;
+}
+message BeginReplicaReplacementResponse { AdminOperationResult result = 1; }
+
+message EntryAdminRequest {
+  QueueTarget target = 1;
+  EntryID entry_id = 2;
+  uint64 expected_generation = 3;
+  uint64 expected_lifecycle_epoch = 4;
+  string action_id = 5;
+  string reason = 6;
+}
+message EntryAdminResponse { AdminOperationResult result = 1; }
+
+message UpsertRoleRequest {
+  string cluster_uid = 1;
+  string role_id = 2;
+  uint64 expected_revision = 3;
+  repeated RoleGrant grants = 4;
+  string action_id = 5;
+  string reason = 6;
+}
+message UpsertRoleResponse { AdminOperationResult result = 1; }
+
+message CreateCredentialRequest {
+  string cluster_uid = 1;
+  string key_id = 2;
+  string principal = 3;
+  repeated string roles = 4;
+  string action_id = 5;
+  string reason = 6;
+}
+message CreateCredentialResponse {
+  AdminOperationResult result = 1;
+  string key_id = 2;
+  // 仅首次创建成功的响应携带一次性原始 API Key；任何重放不得再次返回。
+  string api_key = 3;
+}
+
+message CredentialAdminRequest {
+  string cluster_uid = 1;
+  string key_id = 2;
+  uint64 expected_revision = 3;
+  string action_id = 4;
+  string reason = 5;
+}
+message CredentialAdminResponse { AdminOperationResult result = 1; }
+
+message ReplaceCredentialRolesRequest {
+  string cluster_uid = 1;
+  string key_id = 2;
+  uint64 expected_revision = 3;
+  repeated string roles = 4;
+  string action_id = 5;
+  string reason = 6;
+}
+message ReplaceCredentialRolesResponse { AdminOperationResult result = 1; }
+
+message GetMetaActionRequest { string cluster_uid = 1; string action_id = 2; Consistency consistency = 3; }
+message GetMetaActionResponse { Observation observation = 1; QueryOutcome outcome = 2; AdminOperationResult result = 3; }
+message GetMetaAuditRequest { string cluster_uid = 1; uint64 audit_sequence = 2; Consistency consistency = 3; }
+message MetaAuditSummary {
+  uint64 audit_sequence = 1;
+  string action_id = 2;
+  string principal = 3;
+  string reason = 4;
+  string operation = 5;
+  uint64 revision = 6;
+  AdminOperationResult result = 7;
+  Position position = 8;
+  string queue_uid = 9;
+  string node_uid = 10;
+  uint64 before_revision = 11;
+  uint64 after_revision = 12;
+}
+message GetMetaAuditResponse { Observation observation = 1; QueryOutcome outcome = 2; MetaAuditSummary audit = 3; }
+
+message GetEnforcementStatusRequest { string cluster_uid = 1; string action_id = 2; Consistency consistency = 3; uint32 limit = 4; bytes cursor = 5; }
+message MissingServiceInstance { string node_uid = 1; string boot_id = 2; uint64 service_epoch = 3; }
+message MissingServiceScope {
+  string queue_uid = 1;
+  string partition_uid = 2;
+  string owner_group_uid = 3;
+  uint64 lifecycle_epoch = 4;
+  uint64 placement_epoch = 5;
+}
+message EnforcementRetirement {
+  string node_uid = 1;
+  string boot_id = 2;
+  uint64 service_epoch = 3;
+  string phase = 4;
+  Position completed_at = 5;
+  uint32 missing_count = 6;
+  repeated MissingServiceScope missing = 7;
+}
+message EnforcementRetirementDetails { repeated EnforcementRetirement items = 1; bool truncated = 2; }
+message GetEnforcementStatusResponse {
+  Observation observation = 1;
+  QueryOutcome outcome = 2;
+  AdminWorkflowStatus status = 3;
+  uint32 target_count = 4;
+  uint32 missing_count = 5;
+  repeated MissingServiceInstance missing = 6;
+  QueryPage page = 7;
+  EnforcementRetirementDetails retirements = 8;
+}
+message GetPolicyRolloutStatusRequest { string cluster_uid = 1; string queue_uid = 2; string action_id = 3; Consistency consistency = 4; uint32 limit = 5; bytes cursor = 6; }
+message GetPolicyRolloutStatusResponse {
+  Observation observation = 1;
+  QueryOutcome outcome = 2;
+  AdminWorkflowStatus status = 3;
+  QueryPage page = 4;
+  repeated string pending_partition_uids = 5;
+  uint32 target_count = 6;
+  uint32 missing_count = 7;
+  Position commit_position = 8;
+  uint64 definition_revision = 9;
+}
+
+message GetPartitionStatusRequest { QueueTarget target = 1; Consistency consistency = 2; }
+message PartitionStatus {
+  QueueTarget target = 1;
+  Observation observation = 2;
+  uint64 available_count = 3;
+  bool available_count_known = 4;
+  uint64 leased_count = 5;
+  bool leased_count_known = 6;
+  uint64 retry_pending_count = 7;
+  bool retry_pending_count_known = 8;
+  uint64 dlq_count = 9;
+  bool dlq_count_known = 10;
+  uint64 completed_count = 11;
+  bool completed_count_known = 12;
+  uint64 discarded_count = 13;
+  bool discarded_count_known = 14;
+  LocalPartitionMetrics local_metrics = 15;
+}
+// 本地容量/积压数据是 EVENTUAL 采样，不属于状态计数的线性事务证明。
+message LocalPartitionMetrics {
+  Consistency consistency = 1;
+  string observed_at = 2;
+  uint64 snapshot_index = 3;
+  uint64 pending_count = 4;
+  bool pending_count_known = 5;
+  uint64 pending_bytes = 6;
+  bool pending_bytes_known = 7;
+  uint32 waiters = 8;
+  bool waiters_known = 9;
+  uint64 lag_entries = 10;
+  bool lag_entries_known = 11;
+}
+message GetPartitionStatusResponse { QueryOutcome outcome = 1; PartitionStatus status = 2; }
+
+message GetQueueStatusRequest { string cluster_uid = 1; string queue_uid = 2; Consistency consistency = 3; }
+message GetQueueStatusResponse {
+  QueryOutcome outcome = 1;
+  string cluster_uid = 2;
+  string queue_uid = 3;
+  uint64 definition_revision = 4;
+  repeated PartitionStatus partitions = 5;
+  repeated string missing_partition_uids = 6;
+  bool partial = 7;
+}
+
+message GetNodeStatusRequest { string cluster_uid = 1; }
+// Node 状态仅是响应此 RPC 的本机 EVENTUAL 观测，不代表集群聚合。
+message GetNodeStatusResponse {
+  string cluster_uid = 1;
+  string node_uid = 2;
+  Observation observation = 3;
+  Consistency consistency = 4;
+  string observed_at = 5;
+  uint64 process_heap_bytes = 6;
+  bool process_heap_bytes_known = 7;
+  uint64 goroutine_count = 8;
+  bool goroutine_count_known = 9;
+  uint64 disk_free_bytes = 10;
+  bool disk_free_bytes_known = 11;
+  uint64 storage_bytes = 12;
+  bool storage_bytes_known = 13;
+  uint64 service_epoch = 14;
+  string runtime_phase = 15;
+  bool management_installed = 16;
+  bool management_ready = 17;
+  bool data_installed = 18;
+  bool data_ready = 19;
+}
+
+enum OperationSource {
+  OPERATION_SOURCE_UNSPECIFIED = 0;
+  OPERATION_SOURCE_LEGACY_META_ACTION = 1;
+  OPERATION_SOURCE_CONTROL_OPERATION = 2;
+}
+enum OperationExecutionAvailability {
+  OPERATION_EXECUTION_AVAILABILITY_UNSPECIFIED = 0;
+  OPERATION_EXECUTION_AVAILABILITY_NOT_PROVIDED = 1;
+  OPERATION_EXECUTION_AVAILABILITY_AVAILABLE = 2;
+}
+enum OperationPhase {
+  OPERATION_PHASE_UNSPECIFIED = 0;
+  OPERATION_PHASE_PLANNED = 1;
+  OPERATION_PHASE_ENROLLED = 2;
+  OPERATION_PHASE_ACTIVATED = 3;
+  OPERATION_PHASE_MANAGEMENT_ACTIVE = 4;
+  OPERATION_PHASE_LEARNER_CAUGHT_UP = 5;
+  OPERATION_PHASE_JOINT_COMMITTED = 6;
+  OPERATION_PHASE_CLEANUP_PENDING = 7;
+  OPERATION_PHASE_COMPLETED = 8;
+}
+message OperationExecution {
+  uint64 revision = 1;
+  OperationPhase phase = 2;
+  bool completed = 3;
+}
+message OperationView {
+  string cluster_uid = 1;
+  string meta_group_uid = 2;
+  string operation_id = 3;
+  string kind = 4;
+  OperationSource source = 5;
+  AdminOperationResult first_result = 6;
+  OperationExecutionAvailability execution_availability = 7;
+  OperationExecution execution = 8;
+}
+message GetOperationRequest {
+  string cluster_uid = 1;
+  string operation_id = 2;
+}
+message GetOperationResponse {
+  string cluster_uid = 1;
+  string meta_group_uid = 2;
+  string operation_id = 3;
+  Observation observation = 4;
+  QueryOutcome outcome = 5;
+  OperationView operation = 6;
+}
+
+enum MetaFormatProbeState {
+  META_FORMAT_PROBE_STATE_UNSPECIFIED = 0;
+  META_FORMAT_PROBE_STATE_REPORTED = 1;
+  META_FORMAT_PROBE_STATE_UNKNOWN = 2;
+}
+enum MetaFormatProbeReason {
+  META_FORMAT_PROBE_REASON_NONE = 0;
+  META_FORMAT_PROBE_REASON_TIMEOUT = 1;
+  META_FORMAT_PROBE_REASON_UNREACHABLE = 2;
+  META_FORMAT_PROBE_REASON_ENDPOINT_UNAVAILABLE = 3;
+  META_FORMAT_PROBE_REASON_INVALID_RESPONSE = 4;
+}
+message MetaVoterFormatSupport {
+  string node_uid = 1;
+  uint64 replica_id = 2;
+  MetaFormatProbeState state = 3;
+  repeated uint32 decodable_meta_frame_versions = 4;
+  MetaFormatProbeReason reason = 5;
+}
+message GetMetaFormatSupportRequest {
+  string cluster_uid = 1;
+}
+message GetMetaFormatSupportResponse {
+  string cluster_uid = 1;
+  string meta_group_uid = 2;
+  Observation observation = 3;
+  string observed_at = 4;
+  repeated MetaVoterFormatSupport voters = 5;
+  bool partial = 6;
+}
+
+service Admin {
+  rpc DescribeCluster(DescribeClusterRequest) returns (DescribeClusterResponse);
+  rpc DescribeQueue(DescribeQueueRequest) returns (DescribeQueueResponse);
+  rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+  rpc LookupMessageIDs(LookupMessageIDsRequest) returns (LookupMessageIDsResponse);
+  rpc ListTerminal(ListTerminalRequest) returns (ListTerminalResponse);
+  rpc ListAudit(ListAuditRequest) returns (ListAuditResponse);
+  rpc GetAdminAction(GetAdminActionRequest) returns (GetAdminActionResponse);
+  rpc CreateQueue(CreateQueueRequest) returns (CreateQueueResponse);
+  rpc EnrollDataNode(EnrollDataNodeRequest) returns (EnrollDataNodeResponse);
+  rpc UpdateQueuePolicy(UpdateQueuePolicyRequest) returns (UpdateQueuePolicyResponse);
+  rpc Redrive(EntryAdminRequest) returns (EntryAdminResponse);
+  rpc ForceRedrive(EntryAdminRequest) returns (EntryAdminResponse);
+  rpc Discard(EntryAdminRequest) returns (EntryAdminResponse);
+  rpc UpsertRole(UpsertRoleRequest) returns (UpsertRoleResponse);
+  rpc CreateCredential(CreateCredentialRequest) returns (CreateCredentialResponse);
+  rpc RevokeCredential(CredentialAdminRequest) returns (CredentialAdminResponse);
+  rpc ReplaceCredentialRoles(ReplaceCredentialRolesRequest) returns (ReplaceCredentialRolesResponse);
+  rpc GetMetaAction(GetMetaActionRequest) returns (GetMetaActionResponse);
+  rpc GetMetaAudit(GetMetaAuditRequest) returns (GetMetaAuditResponse);
+  rpc GetEnforcementStatus(GetEnforcementStatusRequest) returns (GetEnforcementStatusResponse);
+  rpc GetPolicyRolloutStatus(GetPolicyRolloutStatusRequest) returns (GetPolicyRolloutStatusResponse);
+  rpc GetPartitionStatus(GetPartitionStatusRequest) returns (GetPartitionStatusResponse);
+  rpc GetQueueStatus(GetQueueStatusRequest) returns (GetQueueStatusResponse);
+  rpc GetNodeStatus(GetNodeStatusRequest) returns (GetNodeStatusResponse);
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
+  rpc BeginReplicaReplacement(BeginReplicaReplacementRequest) returns (BeginReplicaReplacementResponse);
+  rpc GetMetaFormatSupport(GetMetaFormatSupportRequest) returns (GetMetaFormatSupportResponse);
+}

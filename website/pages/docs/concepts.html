@@ -1,0 +1,25 @@
+<p>RivetMQ 把任务持久化到队列分区，并通过复制保存状态。应用负责定义任务内容、消费处理和业务幂等；Broker 负责接收发布、管理租约并记录处理结果。</p>
+
+<h2 id="task-lifecycle">任务生命周期</h2>
+<p>生产者发布消息后，Broker 为其分配 Entry 身份。消费者领取任务时获得有期限的租约。处理成功后 ACK；需要稍后再处理时 NACK；进程失联时，租约到期后任务可以再次领取。因此，同一任务可能被多次处理，业务写入应使用稳定的任务 ID 或业务幂等键。</p>
+
+<h2 id="delivery-guarantee">投递语义</h2>
+<p>RivetMQ 提供至少一次投递语义。它不承诺 handler 只运行一次，也不承诺一次外部副作用与 ACK 构成跨系统原子事务。若付款、发邮件或写入另一个数据库后进程退出，任务可能再次出现；应用应在自己的业务存储中记录幂等结果。</p>
+
+<h2 id="queue-identity">队列身份</h2>
+<p>队列名称适合展示和发现，QueueUID 用于区分队列实体。删除后以相同名称重建的队列有新的身份。SDK 缓存已发现的 QueueUID；应用确认切换到新队列时，应明确更新配置或创建新的客户端实例。</p>
+
+<h2 id="write-evidence">写操作结果证据</h2>
+<p>SDK 将调用结果分为未发送、明确应用、明确拒绝和未知。收到完整且有效的业务回执才能归入后两种确定结果。请求发出后连接断开或响应超时，可能意味着服务端已经接纳请求，结果应视为 UNKNOWN。UNKNOWN 表示证据不足，不表示操作失败，也不是重试许可。</p>
+<p>发布结果未知时，使用原消息 ID 查询关联记录。暂时查不到记录不能证明原请求以后不会提交；不要立即换一个 ID 重投，否则可能产生重复任务。见<a href="/docs/delivery/">投递与故障处理</a>。</p>
+
+<h2 id="replication-and-readiness">复制与就绪</h2>
+<p>任务按分区持久化并通过 Raft 复制。节点恢复使用 WAL 和快照，详见<a href="/docs/clustering/">集群架构</a>与<a href="/docs/maintenance/">维护与恢复</a>。集群管理接口报告的节点或队列状态只能覆盖其各自范围。发布和领取是否成功仍由具体请求的授权、目标和分区执行条件决定。平台与部署边界见<a href="/releases/">版本与兼容性</a>。</p>
+
+<h2 id="queue-comparison">与常见消息和任务系统对照</h2>
+<p>评估 RivetMQ 时，可以先走一遍 <a href="/tutorials/#order-webhook">订单 Webhook 的处理流程</a>，看 Go Worker 的租约、续租、ACK/NACK 和单条任务结果核查是否符合业务要求。</p>
+<dl class="reference-list">
+  <dt>RabbitMQ</dt><dd>支持工作队列、消费者确认和重新投递，Quorum Queues 也基于 Raft 做持久化复制。可按既有协议、可用客户端和运维环境评估。<a href="https://www.rabbitmq.com/tutorials/tutorial-two-go">工作队列</a> · <a href="https://www.rabbitmq.com/docs/quorum-queues">Quorum Queues</a></dd>
+  <dt>Asynq</dt><dd>面向 Go 的后台任务库，使用 Redis 作为后端，提供失败重试和任务查看。RivetMQ 以独立队列服务部署，由自身副本完成持久化与复制。<a href="https://github.com/hibiken/asynq">Asynq 项目说明</a></dd>
+  <dt>Apache Kafka</dt><dd>Kafka 的事件流存储以主题和保留期组织，消费者可以重复读取。在 RivetMQ 的后台作业中，Worker 领取任务并确认处理结果，调用方可以查单条任务。<a href="https://kafka.apache.org/intro/">Kafka 事件流介绍</a></dd>
+</dl>

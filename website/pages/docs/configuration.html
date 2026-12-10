@@ -1,0 +1,48 @@
+<p>节点入口使用本机只读 bootstrap JSON 描述。这里记录当前源码接受的字段结构和校验边界；它不是一份可直接启动的集群配置。完整初始化涉及集群身份、证书、成员地址和独立数据目录，按<a href="/quickstart/">本机演示</a>了解流程，并先阅读<a href="/docs/">其他文档</a>。不要将占位片段直接用于生产。</p>
+
+<h2 id="bootstrap-fields">Bootstrap 字段</h2>
+<p>顶层字段使用精确的 snake_case 名称。当前解码器允许以下字段；除 <code>public</code> 外均为结构字段，不能假定省略后会自动生成有效身份或安全材料：</p>
+<pre><code class="language-text">cluster_uid
+node_uid
+meta_group_uid
+meta_peers
+peers
+data_dir
+listen_address
+development_single_node
+development_single_host
+limits
+public
+ca_file
+certificate_file
+key_file</code></pre>
+<p>解码器拒绝未知字段、重复字段、尾随 JSON 内容，以及超过 1 MiB 或为空的 JSON。PEM 文件路径可相对 bootstrap 文件所在目录解析；CA、节点证书、私钥分别由 <code>ca_file</code>、<code>certificate_file</code>、<code>key_file</code> 指定。PEM 必须是 1 字节至 256 KiB 的普通文件，路径不可经过符号链接/reparse point。不要内联密钥材料。</p>
+
+<h2 id="identity-and-members">身份与初始成员</h2>
+<p><code>cluster_uid</code>、<code>node_uid</code>、<code>meta_group_uid</code> 必须是有效 UID。<code>meta_peers</code> 固定初始 Meta voters，只接受 1 或 3 个；每个条目包含 <code>node_uid</code> 与非零 <code>replica_id</code>，并按 ReplicaID 严格递增、NodeUID 不重复。RF1 必须显式设置 <code>development_single_node</code>；RF3 不得设置该标记。</p>
+<p><code>peers</code> 为固定 TLS 身份绑定，条目含 <code>node_uid</code>、<code>endpoint</code>、<code>san</code>、<code>fault_domain</code> 和 32 字节 SHA-256 <code>fingerprint</code>（JSON 中为 0–255 的整数数组）。其成员必须精确覆盖 Meta voters；若本机是非 controller DATA 节点，还需包含本机 peer。每个初始 Meta 成员都会以 MANAGEMENT 与 DATA 双角色进入初始目录；这不代表后续独立授权已经完成。</p>
+
+<h2 id="data-directory-and-listener">数据目录与内部 Listener</h2>
+<p><code>data_dir</code> 必须是规范的本地绝对路径，最多 120 个 UTF-16 单元，不能是 UNC 路径；源码还会预检快照安装临时路径长度。应为每个节点准备独立、持久且可写的数据根目录。bootstrap 校验发现目录中既有节点库存不匹配时会拒绝启动；不要通过删除目录来绕过错误。</p>
+<p><code>listen_address</code> 必须为 <code>host:port</code>，主机和端口不能为空，端口范围为 1–65535。Raft 节点间身份使用 mTLS；所有固定 peer 地址、SAN、证书和指纹必须对应同一可信成员关系。</p>
+
+<h2 id="public-listeners-and-tls">公共 Listener 与 TLS</h2>
+<p>公共 Client、Admin、HTTP listener 通过可选的 <code>public</code> 字段配置，各 listener 当前允许 <code>listen_address</code>、<code>advertise_endpoint</code> 和 <code>limits</code>。公共服务使用 TLS；Client/Admin 使用 API Key 与按操作授权。广告主机须可由客户端访问并出现在节点证书 SAN 中；各 bind 地址与广告地址须互异。完整字段语义和 SDK 连接方式见<a href="/docs/api/">公共 API 参考</a>。</p>
+<p>以下为已有 bootstrap 中的公共服务片段。回环地址适用于本地绑定；公示端点需要按证书 SAN 和客户端实际访问路径填写。</p>
+<pre><code class="language-json">{
+  "public": {
+    "client": {"listen_address": "127.0.0.1:8080", "advertise_endpoint": "https://localhost:8080"},
+    "admin": {"listen_address": "127.0.0.1:8081", "advertise_endpoint": "https://localhost:8081"},
+    "http": {"listen_address": "127.0.0.1:8082", "advertise_endpoint": "https://localhost:8082"}
+  }
+}</code></pre>
+<p>省略 <code>public</code> 时，节点不启用上述公共 listener。完整的 bootstrap 还需包含集群、节点身份、成员、数据目录与 PEM 路径。</p>
+
+<h2 id="defaults-and-diagnostics">默认值与故障自查</h2>
+<p>bootstrap 的结构字段在当前解码路径中没有通用的配置文件模板或身份自动生成默认值；例如空/缺失成员信息会在校验阶段失败。可选 <code>public</code> 省略时不启用新增公共 listener。不要把零值 limits 理解为推荐容量；如需配置限额，应按源码对应字段与部署负载审查。</p>
+<ul>
+<li>提示字段名无效：核对精确 snake_case 拼写，删除重复键和未支持字段。</li>
+<li>PEM 读取失败：从 bootstrap 文件所在目录核对相对路径，确认文件为普通文件、尺寸范围正确且未经过链接。</li>
+<li>成员校验失败：核对 Meta voter 数量、ReplicaID 顺序、peers 精确成员集合，以及固定 SAN/指纹绑定。</li>
+<li>路径或 Listener 拒绝：核对本地规范绝对数据目录、路径长度和 <code>host:port</code> 端口范围。</li>
+</ul>

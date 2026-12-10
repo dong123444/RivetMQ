@@ -1,0 +1,19 @@
+<p>RivetMQ 将集群控制状态与任务数据分开管理。Meta 负责成员、放置和管理操作，Data 分区通过 Raft 复制任务状态。先通过<a href="/quickstart/">快速开始</a>理解单节点链路，再查看<a href="/docs/install/">安装部署</a>中的正式节点启动要求。</p>
+<h2 id="meta-and-data">Meta 与 Data 的职责</h2>
+<p>Meta 成员组成控制面的 Raft 组，保存集群目录、队列放置、授权与管理操作进度。Data 节点承载实际分区及其 WAL、状态库和快照。纯 Controller 可以执行管理操作，但不能处理消息；纯 Data 节点必须经过登记、激活、管理用途安装、分区分配和独立 DATA 授权，才有机会服务分区。</p>
+<p>集群管理状态与 Data 的实际投票配置可能暂时不同。查看拓扑时，分别核对正式放置、Data 当前 voter/learner 观测、授权状态和实际就绪条件。拓扑中出现一个节点，不等于它已具备服务资格。</p>
+<h2 id="replication-factor">RF3 与多数派</h2>
+<p>RF3 分区以三个 voter 的 Raft 组保存数据；提交需要多数派可达。单个副本暂时不可用时，两个健康 voter 仍可能推进。若只有一个 voter 可达，不能据此认定写入已提交或允许绕过 quorum。三个副本运行在同一台主机时，主机故障会同时影响所有副本。</p>
+<p>DATA 授权和副本复制是不同条件：授权已安装并不证明副本赶上提交位置；Raft voter 数也不证明目标持有当前 DATA 授权。要判断队列是否能服务，结合管理状态、分区观察和客户端请求结果核实。</p>
+<h2 id="enroll-and-replace">登记节点与替换副本</h2>
+<p>纯 DATA 节点由 Admin 的登记操作加入目录。登记输入绑定 NodeUID、公布地址、证书 SAN 与证书 SHA-256 指纹；后台还会发现目标真实 Boot 并进行反向挑战。登记回执表示意图已提交，后续通过原 ActionID 查询执行阶段。激活和 MANAGEMENT 安装完成也不代表该节点已有分区 DATA 服务能力。</p>
+<p>RF3 副本替换针对一个既有分区一次进行。管理操作校验现有 owner、放置代次、队列 revision、被替换节点和目标 DATA 节点。工作流先追赶 learner，再提交联合配置、完成新放置，最后封口旧副本。切换期间可能短暂未就绪；旧节点离线会延迟本机封口。使用原 ActionID 查询进度，不要因响应未知而另发替换操作。</p>
+<h2 id="verify-cluster">检查清单</h2>
+<ul>
+<li>对照集群目录确认节点角色、端点和证书 SAN；证书指纹须与登记对象一致。</li>
+<li>用 Admin 的节点状态核实服务代次、阶段、MANAGEMENT 与 DATA 安装/就绪。</li>
+<li>对目标分区分别核对正式放置和实际 Raft voter/learner 观察；不要把 Meta 目录当成副本追赶证明。</li>
+<li>替换期间按原 ActionID 查询工作流，确认完成阶段并检查旧副本封口状态。</li>
+<li>观察客户端路由与发布结果；遇到 UNKNOWN 时保留原请求身份并查证。</li>
+</ul>
+<p>安全边界见<a href="/docs/security/">安全与授权</a>；副本滞后排查见<a href="/docs/troubleshooting/">故障排查</a>。更多接口依据见<a href="/docs/">文档索引</a>与<a href="/releases/">版本说明</a>。</p>

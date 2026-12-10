@@ -1,0 +1,27 @@
+<p>项目提供 Prometheus、Grafana、Loki、Tempo 与 OpenTelemetry Collector 的部署示例，供本机或受控环境诊断。任务、审计和操作结果仍由对应的 Admin 查询核实。</p>
+<h2 id="configure-collection">启动观测示例</h2>
+<p>先启动 Broker 并核对 HTTP listener 和证书 SAN。在源码目录之外准备两个目录，凭据目录放 Broker 公共 TLS 的信任 CA <code>ca.pem</code> 和一行 <code>metrics-api-key</code>，日志目录放 Recorder 输出的 JSON 行文件。<code>deploy/observability/prometheus/prometheus.yml</code> 的目标端口和 <code>tls_config.server_name</code> 要与实例匹配。</p>
+<p>在 PowerShell 中设置已准备的目录，进入源码目录下的 <code>deploy/observability</code> 运行 Compose。以下路径仅用于展示参数格式。</p>
+<pre><code class="language-powershell">$env:RIVETMQ_OBSERVABILITY_SECRETS = 'C:/rivetmq-example/secrets'
+$env:RIVETMQ_OBSERVABILITY_LOGS = 'C:/rivetmq-example/logs'
+docker compose config --quiet
+docker compose up -d</code></pre>
+<p>示例把 Grafana 和 Prometheus 分别绑定到本机 3000 和 9090；OTLP HTTP 的本机接收地址为 <code>http://127.0.0.1:4318/v1/traces</code>。先在 Prometheus 核对抓取结果，再查看 Grafana。</p>
+<h2 id="health-and-readiness">健康与就绪</h2>
+<p>HTTP 提供 <code>/healthz</code>、<code>/readyz</code> 和 <code>/metrics</code>。<code>/healthz</code> 用于判断进程健康；<code>/readyz</code> 当前检查节点管理启动的登记、安装事实和 Meta 就绪。它不能替代每个分区的 DATA 可服务条件，也不能证明整个队列所有副本健康。</p>
+<p><code>/metrics</code> 使用 MANAGEMENT 证明，需要有效 API Key 与当前 <code>cluster.inspect</code> 权限。Prometheus 的 <code>up</code> 只表示该抓取目标的抓取结果，不代表 Broker READY、集群健康或 Raft quorum。</p>
+<h2 id="metrics-logs-traces">指标、日志与 Trace</h2>
+<p>Recorder 可输出 JSON 行日志与 OTLP 链路，示例 Collector 将日志发送至 Loki、trace 发送至 Tempo；Prometheus 通过 HTTPS 抓取 Broker。配置抓取时启用 CA 和主机名校验，并提供具备 inspect 权限的专用 Key。日志文件应使用 JSON 行格式，避免混入 Raft 普通文本日志。日志与 trace 可能包含运维上下文，按组织的访问和保留策略保护。</p>
+<p>仪表板是有界、异步的观测视图。分区 scope/事件有固定 series 上限，后台每轮只读取有限分区；新分区可能没有序列。采样失败或过期会省略数据，缺失不等于零。任务计数只代表已观测 Leader 样本，不是同一时刻的权威全集。权威任务、审计和操作结果应使用 Admin 查询。</p>
+<h2 id="dashboards-and-limits">看板与边界</h2>
+<p>示例包含集群总览、队列总览、投递与重试、分区与 Raft、存储与快照、拓扑与审计六类 Dashboard。可从集群总览查看抓取与整体趋势，再按专题进入队列、分区、存储和拓扑面板。看板源 JSON 由 Grafana provisioning 管理，重新部署会覆盖 Grafana UI 中独立保存的修改。</p>
+<p>存储面板展示分区 WAL、状态库、live body 与快照文件长度估算；快照是节点恢复材料，不是异机备份或灾难恢复保证。磁盘可用量来自 DataDir 所在卷，不应将分区值求和。当前正文引用量、可回收正文和最老任务年龄没有可靠采集来源，相关图表可能为空。quorum 面板只展示近期真实 ReadIndex 历史确认，不能承诺实时可用。</p>
+<h2 id="observability-checklist">检查清单</h2>
+<ul>
+<li>确认抓取目标使用正确 HTTPS 端口，TLS CA 与 server name 校验开启。</li>
+<li>确认抓取 Key 具有 <code>cluster.inspect</code>，并从日志、命令历史及共享文件移除凭据原文。</li>
+<li>区分进程健康、Meta 就绪、Prometheus 抓取和具体 Data 分区可服务状态。</li>
+<li>查看样本时间与缺失标签；将过期、未登记或超限序列标记为未知，而不是零。</li>
+<li>遇到任务、审计或动作疑问，以 Admin 结果复核看板推测。</li>
+</ul>
+<p>副本和状态核对见<a href="/docs/clustering/">集群与副本</a>，磁盘和版本维护见<a href="/docs/maintenance/">维护与兼容</a>，常见症状见<a href="/docs/troubleshooting/">故障排查</a>。</p>

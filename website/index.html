@@ -1,0 +1,79 @@
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap hero-copy">
+    <div class="hero-intro">
+      <h1 id="hero-title">面向 Go 后端的<br>分布式任务队列</h1>
+      <p class="hero-description">把订单回调交给后台 Worker。客户接口暂时不可用，队列会按策略重试。想知道某笔订单有没有通知成功，可以按消息 ID 查到它的处理状态。</p>
+      <div class="actions">
+        <a class="button primary" href="/tutorials/#order-webhook">看订单 Webhook 示例</a>
+        <a class="source-link" href="/quickstart/">在本机运行</a>
+      </div>
+    </div>
+    <aside class="preview-notes" aria-labelledby="start-title">
+      <h2 id="start-title">获取 RivetMQ 源码</h2>
+      <p>下载 2.0 源码，解压后即可按快速开始在本机试跑。</p>
+      <a class="button primary" href="https://github.com/dong123444/RivetMQ/archive/refs/tags/2.0.zip">下载 2.0 源码 ZIP</a>
+      <p class="repo-address"><a href="https://github.com/dong123444/RivetMQ">在 GitHub 查看项目</a> · <a href="https://github.com/dong123444/RivetMQ/blob/2.0/LICENSE">Apache 2.0</a></p>
+      <pre aria-label="Git 克隆命令"><code>git clone -b 2.0 --depth 1 https://github.com/dong123444/RivetMQ.git</code></pre>
+    </aside>
+  </div>
+</section>
+
+<section class="section wrap" aria-labelledby="why-title">
+  <h2 id="why-title">交给队列之后，任务怎么处理？</h2>
+  <div class="advantages">
+    <article>
+      <h3>查清一条任务的去向</h3>
+      <p>发布超时，任务仍可能已经入队。SDK 返回 <code>UNKNOWN</code> 时，用原消息 ID 查找关联条目，再逐条核对状态。一次查不到，仍需继续核实。</p>
+      <a href="/docs/delivery/#resolve-unknown">发布超时后怎么查</a>
+    </article>
+    <article>
+      <h3>Worker 退出，任务可以重领</h3>
+      <p>Worker 领取任务时获得租约，长作业可以续租。进程意外退出后，租约到期，其他 Worker 可以重新领取。业务端用幂等键处理重复投递。</p>
+      <a href="/docs/delivery/#competing-consumers">领取、续租与确认</a>
+    </article>
+    <article>
+      <h3>用多个副本保存任务</h3>
+      <p>任务按分区持久化。配置三个 Raft 投票副本时，写入由多数派提交。节点重启后，通过快照和日志恢复分区状态。</p>
+      <a href="/docs/clustering/#replication-factor">三副本如何提交写入</a>
+    </article>
+  </div>
+  <p class="compare-link"><a href="/docs/concepts/#queue-comparison">和 RabbitMQ、Asynq、Kafka 怎么选？</a></p>
+</section>
+
+<section class="section wrap split-section" aria-labelledby="use-title">
+  <h2 id="use-title">使用场景</h2>
+  <div class="use-list">
+    <article class="use-case">
+      <h3>异步投递 Webhook</h3>
+      <p>订单已付款，客户的回调接口却返回了 503。让 Worker 按策略重试，耗尽次数后进入死信，方便客户恢复服务后核查和补发。<a href="/tutorials/#order-webhook">运行订单示例</a></p>
+    </article>
+    <article class="use-case">
+      <h3>生成报表</h3>
+      <p>月末多人同时导出报表。业务接口提交任务后即可返回，多个 Go Worker 从同一个队列领取作业。报表写好后由 Worker 确认完成。</p>
+    </article>
+    <article class="use-case">
+      <h3>处理文件</h3>
+      <p>用户上传大文件后，由 Worker 在后台转码。耗时较长就续租，输入损坏则由处理函数标记为永久失败，省去对同一份坏文件的反复处理。</p>
+    </article>
+  </div>
+</section>
+
+<section class="section wrap split-section" aria-labelledby="try-title">
+  <h2 id="try-title">自己部署试用</h2>
+  <div class="try-project">
+    <p>RivetMQ 由个人开发维护。官网和项目演示共用一台配置有限的服务器，建议在自己的电脑或服务器上部署试用，压测也请使用自己的实例。</p>
+    <p>下载源码后，可以在 Windows amd64（NTFS）或 Linux amd64（ext4）上用 Go 1.26.4 验证发布、领取和确认。</p>
+    <a href="/quickstart/#first-task">运行第一条任务</a> · <a href="/community/#report">联系维护者</a>
+  </div>
+</section>
+
+<section class="section wrap split-section" aria-labelledby="operate-title">
+  <h2 id="operate-title">部署与运维</h2>
+  <ul class="docs-list">
+    <li><a href="/docs/install/">启动节点</a><span>准备节点身份、监听地址和数据目录，检查服务是否就绪。</span></li>
+    <li><a href="/docs/security/">配置访问权限</a><span>为客户端配置 TLS 和 API Key，给业务调用与管理操作分配权限。</span></li>
+    <li><a href="/docs/observability/">观察队列运行情况</a><span>从健康检查、指标和日志着手，定位任务积压或节点异常。</span></li>
+    <li><a href="/docs/troubleshooting/#order-webhook">核查失败的投递</a><span>结合 Worker 的 HTTP 记录和队列里的任务状态，判断订单通知是否需要补发。</span></li>
+    <li><a href="/docs/maintenance/">维护与恢复</a><span>变更前检查容量和副本状态，了解快照的用途与恢复条件。</span></li>
+  </ul>
+</section>

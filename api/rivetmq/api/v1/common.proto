@@ -1,0 +1,253 @@
+syntax = "proto3";
+package rivetmq.api.v1;
+option go_package = "github.com/dong123444/RivetMQ/api/rivetmq/api/v1;apiv1";
+
+message Position { uint64 index = 1; uint32 ordinal = 2; }
+message EntryID { string partition_uid = 1; Position position = 2; }
+message QueueTarget { string cluster_uid = 1; string queue_uid = 2; string partition_uid = 3; uint64 placement_epoch = 4; }
+message Header { string key = 1; string value = 2; }
+message AuditID { string owner_group_uid = 1; Position position = 2; }
+enum ResultCode {
+  RESULT_CODE_UNSPECIFIED = 0;
+  RESULT_CODE_APPLIED = 1;
+  RESULT_CODE_ALREADY_APPLIED = 2;
+  RESULT_CODE_STALE_FENCE = 3;
+  RESULT_CODE_CONFLICT = 4;
+  RESULT_CODE_INVALID_STATE = 5;
+  RESULT_CODE_NOT_FOUND = 6;
+  RESULT_CODE_QUEUE_ID_MISMATCH = 7;
+  RESULT_CODE_QUEUE_DELETED = 8;
+  RESULT_CODE_INVALID_COMMAND = 9;
+  RESULT_CODE_RESULT_NOT_RETAINED = 10;
+  RESULT_CODE_NOT_LEADER = 11;
+  RESULT_CODE_RATE_LIMITED = 12;
+  RESULT_CODE_NODE_OVERLOADED = 13;
+  RESULT_CODE_APPLY_BACKPRESSURE = 14;
+  RESULT_CODE_TOO_MANY_WAITERS = 15;
+  RESULT_CODE_CLAIM_BUFFER_TOO_SMALL = 16;
+  RESULT_CODE_INSUFFICIENT_DURABLE_CAPACITY = 17;
+  RESULT_CODE_LOCAL_STORAGE_PRESSURE = 18;
+  RESULT_CODE_STORAGE_IO_FAULT = 19;
+  RESULT_CODE_METADATA_UNAVAILABLE = 20;
+  RESULT_CODE_AUTHORITY_UNAVAILABLE = 21;
+  RESULT_CODE_OUTCOME_UNKNOWN = 22;
+  RESULT_CODE_UNAUTHENTICATED = 23;
+  RESULT_CODE_PERMISSION_DENIED = 24;
+  RESULT_CODE_EMPTY = 25;
+}
+enum Consistency {
+  CONSISTENCY_UNSPECIFIED = 0;
+  CONSISTENCY_EVENTUAL = 1;
+  CONSISTENCY_LINEARIZABLE = 2;
+}
+message Observation {
+  string owner_group_uid = 1;
+  string source_node_uid = 2;
+  uint64 observed_term = 3;
+  uint64 commit_index = 4;
+  uint64 applied_index = 5;
+  uint64 read_index = 6;
+  Consistency consistency = 7;
+  string meta_group_uid = 8;
+}
+message OperationResult {
+  ResultCode code = 1;
+  QueueTarget target = 2;
+  EntryID entry_id = 3;
+  uint64 generation = 4;
+  uint32 delivery_count = 5;
+  uint64 lease_revision = 6;
+  uint64 lease_duration_nanos = 7;
+  uint64 retry_generation = 8;
+  uint64 retry_delay_nanos = 9;
+  Position applied_position = 10;
+  string action_id = 11;
+  AuditID audit_id = 12;
+}
+message MessageEnvelope {
+  string message_id = 1;
+  string routing_key = 2;
+  string content_type = 3;
+  string correlation_id = 4;
+  uint64 business_version = 5;
+  repeated Header headers = 6;
+  bytes body = 7;
+  string produced_at = 8;
+  string trace_parent = 9;
+  string trace_state = 10;
+}
+
+enum QueryOutcome {
+  QUERY_OUTCOME_UNSPECIFIED = 0;
+  QUERY_OUTCOME_OK = 1;
+  QUERY_OUTCOME_NOT_FOUND = 2;
+  QUERY_OUTCOME_RESULT_NOT_RETAINED = 3;
+  QUERY_OUTCOME_BUDGET_EXCEEDED = 4;
+}
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_AVAILABLE = 1;
+  TASK_STATE_LEASED = 2;
+  TASK_STATE_RETRY_PENDING = 3;
+  TASK_STATE_DLQ = 4;
+  TASK_STATE_COMPLETED = 5;
+  TASK_STATE_DISCARDED = 6;
+}
+
+enum DeliveryState {
+  DELIVERY_STATE_UNSPECIFIED = 0;
+  DELIVERY_STATE_ACTIVE = 1;
+  DELIVERY_STATE_LATE_ACK_ALLOWED = 2;
+  DELIVERY_STATE_INACTIVE_OR_RESULT_NOT_RETAINED = 3;
+}
+
+message MessageMetadata {
+  string message_id = 1;
+  string routing_key = 2;
+  string content_type = 3;
+  string correlation_id = 4;
+  uint64 business_version = 5;
+  repeated Header headers = 6;
+  string produced_at = 7;
+  string trace_parent = 8;
+  string trace_state = 9;
+}
+
+message TaskSummary {
+  EntryID entry_id = 1;
+  MessageMetadata metadata = 2;
+  uint64 body_size = 3;
+  TaskState state = 4;
+  uint64 generation = 5;
+  uint32 delivery_count = 6;
+  Position ready_sequence = 7;
+  uint64 lease_revision = 8;
+  uint64 lease_duration_nanos = 9;
+  uint64 retry_generation = 10;
+  uint64 retry_delay_nanos = 11;
+  uint64 terminal_sequence = 12;
+}
+
+message QueryPage {
+  bytes cursor = 1;
+  uint64 last_sequence = 2;
+  uint64 pruned_through = 3;
+  Position pruned_at = 4;
+  bool has_more = 5;
+}
+
+message MatchingRenewReceipt {
+  uint64 from_revision = 1;
+  uint64 to_revision = 2;
+  uint64 duration_nanos = 3;
+  OperationResult first_result = 4;
+}
+
+message MatchingCompletionReceipt { OperationResult first_result = 1; }
+
+message MatchingDispositionReceipt {
+  string kind = 1;
+  uint64 from_revision = 2;
+  OperationResult first_result = 3;
+}
+
+message MatchingReceipts {
+  MatchingRenewReceipt renew = 1;
+  MatchingCompletionReceipt completion = 2;
+  MatchingDispositionReceipt disposition = 3;
+}
+
+// TaskPolicy 是公开的队列投递策略白名单，不包含内部调度状态。
+message TaskPolicy {
+  uint32 max_delivery_attempts = 1;
+  uint64 lease_duration_nanos = 2;
+  string retry_algorithm = 3;
+  uint64 retry_base_delay_nanos = 4;
+  uint32 retry_multiplier = 5;
+  uint64 retry_max_delay_nanos = 6;
+  uint64 terminal_result_retention_nanos = 7;
+  uint64 redrive_cooldown_nanos = 8;
+  uint32 max_message_bytes = 9;
+  uint64 policy_version = 10;
+}
+
+enum AdminOperationCode {
+  ADMIN_OPERATION_CODE_UNSPECIFIED = 0;
+  ADMIN_OPERATION_CODE_APPLIED = 1;
+  ADMIN_OPERATION_CODE_ALREADY_APPLIED = 2;
+  ADMIN_OPERATION_CODE_CONFLICT = 3;
+  ADMIN_OPERATION_CODE_REJECTED = 4;
+  ADMIN_OPERATION_CODE_UNKNOWN = 5;
+  ADMIN_OPERATION_CODE_NOT_LEADER = 6;
+  ADMIN_OPERATION_CODE_NOT_READY = 7;
+  ADMIN_OPERATION_CODE_NODE_OVERLOADED = 8;
+  ADMIN_OPERATION_CODE_UNAUTHENTICATED = 9;
+  ADMIN_OPERATION_CODE_PERMISSION_DENIED = 10;
+}
+
+// AdminOperationResult 仅暴露面向调用方的原子结果字段。
+message AdminOperationResult {
+  AdminOperationCode code = 1;
+  string action_id = 2;
+  uint64 audit_sequence = 3;
+  Position applied_position = 4;
+  string queue_uid = 5;
+  string node_uid = 6;
+  uint64 revision = 7;
+  string cluster_uid = 8;
+  string owner_group_uid = 9;
+  string leader_admin_endpoint = 10;
+  string leader_node_uid = 11;
+  uint64 observed_term = 12;
+}
+
+enum AdminWorkflowCode {
+  ADMIN_WORKFLOW_CODE_UNSPECIFIED = 0;
+  ADMIN_WORKFLOW_CODE_PENDING = 1;
+  ADMIN_WORKFLOW_CODE_COMMITTED = 2;
+  ADMIN_WORKFLOW_CODE_ENFORCED = 3;
+  ADMIN_WORKFLOW_CODE_CONVERGED = 4;
+  ADMIN_WORKFLOW_CODE_FAILED = 5;
+}
+
+message AdminWorkflowStatus {
+  string action_id = 1;
+  AdminWorkflowCode code = 2;
+  uint64 revision = 3;
+  uint64 applied_index = 4;
+  uint64 completed_index = 5;
+  string summary = 6;
+}
+
+message RoleGrant {
+  AdminPermission permission = 1;
+  AdminResourceKind resource_kind = 2;
+  string resource_uid = 3;
+}
+
+enum AdminPermission {
+  ADMIN_PERMISSION_UNSPECIFIED = 0;
+  ADMIN_PERMISSION_QUEUE_PUBLISH = 1;
+  ADMIN_PERMISSION_QUEUE_CONSUME = 2;
+  ADMIN_PERMISSION_QUEUE_INSPECT = 3;
+  ADMIN_PERMISSION_QUEUE_REDRIVE = 4;
+  ADMIN_PERMISSION_QUEUE_REDRIVE_FORCE = 5;
+  ADMIN_PERMISSION_QUEUE_DISCARD = 6;
+  ADMIN_PERMISSION_QUEUE_CONFIGURE = 7;
+  ADMIN_PERMISSION_CLUSTER_INSPECT = 8;
+  ADMIN_PERMISSION_CLUSTER_CONFIGURE = 9;
+  ADMIN_PERMISSION_CLUSTER_REPAIR = 10;
+  ADMIN_PERMISSION_CLUSTER_MEMBERSHIP = 11;
+  ADMIN_PERMISSION_AUDIT_READ = 12;
+  ADMIN_PERMISSION_CREDENTIAL_MANAGE = 13;
+}
+
+enum AdminResourceKind {
+  ADMIN_RESOURCE_KIND_UNSPECIFIED = 0;
+  ADMIN_RESOURCE_KIND_CLUSTER = 1;
+  ADMIN_RESOURCE_KIND_QUEUE = 2;
+}
+
+
+

@@ -1,0 +1,18 @@
+<p>RivetMQ 公共服务使用 TLS 和 API Key，节点间 RaftPlane 使用 mTLS。凭据管理和权限安装有独立步骤；部署前请先核对配置与证书，不要把示例值当作生产凭据。参见<a href="/quickstart/">快速开始</a>及<a href="/docs/">文档索引</a>。</p>
+<h2 id="transport-security">TLS 与 mTLS</h2>
+<p>Client、Admin、HTTP 是独立的 TLS listener，RaftPlane 使用节点间 mTLS 地址。公开端点的证书 SAN 必须覆盖公布的 DNS 名称；客户端应验证服务端证书链与主机名。节点登记时的地址、SAN 和证书指纹必须与目标实际身份匹配。不要关闭证书验证来绕过连接错误。</p>
+<p>开发指南描述的 TLS 1.3 SDK 示例要求调用方提供受信 CA。正式部署还需自行保护 CA 私钥和节点私钥，并限制证书签发与轮换权限。文档中的占位地址和示例不包含可用证书或密钥。</p>
+<h2 id="api-keys-and-rbac">API Key 与 RBAC</h2>
+<p>公共 API 使用 Bearer API Key。服务端依据固定 RPC 方法选择 DATA 或 MANAGEMENT 用途，客户端 metadata 不能自行改变用途。RBAC 再按操作权限授权，例如集群查看、成员管理、队列操作和消息处理。管理权限不等于读取任务正文的权限；拓扑与任务正文也有不同访问边界。</p>
+<p>首次安全初始化通过受信任的本机 Runtime 接口完成，之后可用 Admin 创建和撤销凭据。创建凭据的原始 Key 只在首次确定 APPLIED 回执中返回；安全保存到秘密管理设施，不写入日志、工单或网页。变更角色或撤销 Key 后，按原 ActionID 查询 enforcement 状态，检查目标安装、缺失范围以及 PENDING、FENCED 或 STOPPED 结果。</p>
+<h2 id="separate-management-and-data">MANAGEMENT 与 DATA 分离</h2>
+<p>节点角色、服务会话与双用途授权共同决定操作资格。Controller 可以持有 MANAGEMENT 而不持有 DATA；Data 节点处理分区前还需当前 DATA 授权、持久围栏安装、策略安装和新鲜 quorum 观察。一个用途失效不会自动证明另一个用途有效。接管后旧代目标需要更高代围栏与新的 quorum 证明，不能只依据旧状态缓存判断撤销已生效。</p>
+<h2 id="security-checklist">检查清单</h2>
+<ul>
+<li>核验证书链、证书 SAN 与实际公布端点一致，节点间通道执行双向身份校验。</li>
+<li>检查 API Key 是否通过受保护配置传递，日志中没有 Key、私钥或敏感请求正文。</li>
+<li>按操作所需的最小角色授权；分别检查 MANAGEMENT 和 DATA 的安装、有效期及执行状态。</li>
+<li>权限或凭据变更后，用原 ActionID 查询 enforcement；对 PENDING 查看缺失范围，不能将超时视为完成。</li>
+<li>对写操作 UNKNOWN 保留原 ActionID/KeyID 并查询结果，不盲目创建新身份或重复 mutation。</li>
+</ul>
+<p>健康端点、指标抓取和日志保密方式见<a href="/docs/observability/">可观测性</a>；连接或认证问题见<a href="/docs/troubleshooting/">故障排查</a>。服务接口细节见<a href="/tutorials/">教程</a>。</p>
