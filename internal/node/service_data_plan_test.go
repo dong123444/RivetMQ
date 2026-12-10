@@ -31,22 +31,46 @@ func TestOwnServiceDataPlanIssuesOnceAndReusesCurrentGrant(t *testing.T) {
 	if err != nil || second == nil || second == first || !reflect.DeepEqual(*first, *second) {
 		t.Fatal("相同当前资源产生第二次grant或共享可变记录", err)
 	}
-	admin := meta.AdminContext{ActionID: "plan-never-submitted", Principal: "node", Reason: "验证未知原授权不重发"}
+	admin := meta.AdminContext{ActionID: "plan-never-submitted", Principal: "node", Reason: "验证查无时恢复原授权动作"}
 	pending, err := subject.sessionSigner.SignServiceDataGrant(admin, expected)
 	if err != nil {
 		t.Fatal(err)
 	}
 	subject.pendingOwnDataGrant = &pendingOwnDataGrant{Admin: admin, Input: pending}
-	for i := 0; i < 2; i++ {
-		if g, err := planner.reconcileOwnDataGrant(ctx, []queue.QueueUID{expected.Targets[0].QueueUID}); !errors.Is(err, metaraft.ErrUnknown) || g != nil || subject.pendingOwnDataGrant == nil {
-			t.Fatal("未确认授权被重发、丢弃或绕过", err)
-		}
+	grant, err := planner.reconcileOwnDataGrant(ctx, []queue.QueueUID{expected.Targets[0].QueueUID})
+	if err != nil || grant == nil || grant.Validate() != nil || subject.pendingOwnDataGrant != nil {
+		t.Fatal("已线性证明查无后未恢复原DATA授权", err)
 	}
 	proof, err := controller.ReadMeta(ctx, metastore.Query{Kind: metastore.QueryAction, ActionID: admin.ActionID})
-	if err != nil || proof.Value.Found {
-		t.Fatal("规划消解暗中重发授权写入", err)
+	if err != nil || !proof.Value.Found || proof.Value.Action == nil {
+		t.Fatal("恢复没有沿用原ActionID", err)
 	}
+	auditProof, err := controller.ReadMeta(ctx, metastore.Query{Kind: metastore.QueryAudit, AuditSequence: proof.Value.Action.AuditSequence})
+	audit := auditProof.Value.Audit
+	if err != nil || !auditProof.Value.Found || audit == nil || audit.Context != admin || audit.GrantRequest == nil || !reflect.DeepEqual(*audit.GrantRequest, pending) || audit.Position != grant.Position {
+		t.Fatal("恢复授权未保留原签名请求或提交位置", err)
+	}
+	recoveredAgain, err := planner.reconcileOwnDataGrant(ctx, []queue.QueueUID{expected.Targets[0].QueueUID})
+	if err != nil || recoveredAgain == nil || !reflect.DeepEqual(*grant, *recoveredAgain) {
+		t.Fatal("已提交的原授权结果未能幂等恢复", err)
+	}
+}
 
+func TestOwnServiceDataPlanRecoversAlreadyCommittedPendingGrant(t *testing.T) {
+	ctx, controller, subject, admin, input := ownDataGrantFixture(t)
+	result, err := subject.requestServiceDataGrant(ctx, admin, input)
+	if err != nil || !result.Found || result.Grant == nil {
+		t.Fatal("夹具未能先提交原授权", err)
+	}
+	subject.pendingOwnDataGrant = &pendingOwnDataGrant{Admin: admin, Input: input.Clone()}
+	grant, err := subject.reconcileOwnDataGrant(ctx, []queue.QueueUID{input.Targets[0].QueueUID})
+	if err != nil || grant == nil || !reflect.DeepEqual(*grant, *result.Grant) || subject.pendingOwnDataGrant != nil {
+		t.Fatal("已提交pending没有直接恢复原授权结果", err)
+	}
+	proof, err := controller.ReadMeta(ctx, metastore.Query{Kind: metastore.QueryAction, ActionID: admin.ActionID})
+	if err != nil || !proof.Value.Found {
+		t.Fatal("恢复已提交结果时原动作消失", err)
+	}
 }
 
 func TestOwnDataGrantLocalSaturationDoesNotBecomeUnknown(t *testing.T) {

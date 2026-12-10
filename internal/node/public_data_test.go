@@ -35,8 +35,8 @@ func dataPublicOptions(t *testing.T) *PublicOptions {
 	for i := range listeners {
 		var listener net.Listener
 		for attempt := 0; attempt < 128; attempt++ {
-			// Windows ephemeral 端口与系统临时出站端口可能冲突；为测试端口固定选择非临时区间。
-			port := 21000 + rand.Intn(24001)
+			// 选择 Ubuntu 和 Windows 默认临时出站端口范围之外的测试端口，供节点重启后复用。
+			port := 21000 + rand.Intn(10000)
 			candidate, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 			if err == nil {
 				listener = candidate

@@ -22,7 +22,7 @@ type pendingOwnDataGrant struct {
 }
 
 // reconcileOwnDataGrant只为本进程完整claim协调当前完整目标集。
-// 原申请结果未知时只读确认，不重发，不生成另一动作绕过未确认状态。
+// 原申请结果未知时先只读确认；查无时保留原签名和动作标识补发。
 func (r *Runtime) reconcileOwnDataGrant(ctx context.Context, queues []queue.QueueUID) (*meta.ServiceDataGrant, error) {
 	if r == nil || ctx == nil || !r.registered.Load() || r.externalSealed.Load() || r.closing.Load() || r.ownDataGrantSlot == nil {
 		return nil, auth.ErrAuthorityUnavailable
@@ -52,7 +52,11 @@ func (r *Runtime) reconcileOwnDataGrant(ctx context.Context, queues []queue.Queu
 			return nil, err
 		}
 		if !result.Found {
-			return nil, metaraft.ErrUnknown
+			// Meta 按原动作及请求指纹去重。补发失败时保留首次未决动作。
+			result, err = r.requestServiceDataGrant(ctx, pending.Admin, pending.Input)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return r.completeOwnDataGrant(result)
 	}
