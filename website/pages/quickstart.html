@@ -1,8 +1,8 @@
 <h2 id="prerequisites">准备源码和环境</h2>
 <p>RivetMQ 由个人开发维护。官网和项目演示共用一台配置有限的服务器，建议在自己的电脑或服务器上部署试用，压测也请使用自己的实例。</p>
-<p>使用 RivetMQ 2.0 源码和 Go 1.26.4。在 Windows amd64 上，将 <code>TEMP</code> 和 <code>TMP</code> 指向可写、路径较短的本地 NTFS 目录。Linux amd64 上，测试临时目录应位于本地 ext4；WSL2 用户可使用发行版内的 ext4 目录。</p>
-<p>可以<a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/2.0.zip">下载 2.0 源码 ZIP</a>，解压后在 <code>RivetMQ-2.0</code> 中打开终端。使用 Git 的读者可以执行下面的命令。</p>
-<pre><code class="language-sh">git clone -b 2.0 --depth 1 https://github.com/dong123444/RivetMQ.git
+<p>使用 RivetMQ 2.1 源码和 Go 1.26.4。在 Windows amd64 上，将 <code>TEMP</code> 和 <code>TMP</code> 指向可写、路径较短的本地 NTFS 目录。Linux amd64 上，测试临时目录应位于本地 ext4；WSL2 用户可使用发行版内的 ext4 目录。</p>
+<p>可以<a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip">下载 2.1 源码 ZIP</a>，解压后在包含 <code>go.mod</code> 的源码根目录打开终端。使用 Git 的读者可以执行下面的命令。</p>
+<pre><code class="language-sh">git clone -b V2.1 --depth 1 https://github.com/dong123444/RivetMQ.git
 cd RivetMQ
 go version</code></pre>
 <h2 id="first-task">运行本机收发测试</h2>

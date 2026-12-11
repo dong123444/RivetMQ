@@ -2,10 +2,14 @@ package client
 
 import (
 	"context"
-	apiv1 "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
-	"github.com/dong123444/RivetMQ/internal/apicontract"
+	"slices"
 	"testing"
 	"time"
+
+	apiv1 "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
+	"github.com/dong123444/RivetMQ/internal/apicontract"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // 新定义的未就绪事实不能被较旧 Leader hint 的就绪状态覆盖。
@@ -54,9 +58,107 @@ func TestReviewClaimAcceptsInitialGenerationZero(t *testing.T) {
 	if _, err := c.cache.StoreIfNewer(q); err != nil {
 		t.Fatal(err)
 	}
-	delivery, empty, err := c.Consumer().claimOne(context.Background(), q, q.Partitions[0])
+	delivery, empty, err := c.Consumer().claimOne(context.Background(), q, q.Partitions[0], 1)
 	if err != nil || empty || delivery == nil || delivery.Generation() != 0 {
 		t.Fatalf("真实消息初始generation=0应可领取：delivery=%v empty=%v err=%v", delivery, empty, err)
+	}
+}
+
+type reviewClaimWaitRPC struct {
+	recordingRPC
+	partitions []string
+	waits      map[string]uint32
+	count      int
+	cancel     context.CancelFunc
+}
+
+func (r *reviewClaimWaitRPC) Claim(_ context.Context, request *apiv1.ClaimRequest) (*apiv1.ClaimResponse, error) {
+	partition := request.GetTarget().GetPartitionUid()
+	r.partitions = append(r.partitions, partition)
+	r.waits[partition] = request.GetWaitTimeoutMs()
+	if len(r.partitions) == r.count {
+		r.cancel()
+	}
+	return &apiv1.ClaimResponse{Result: &apiv1.OperationResult{Code: apiv1.ResultCode_RESULT_CODE_EMPTY, Target: request.GetTarget()}}, nil
+}
+
+func TestReviewClaimSharesWaitAcrossReadyPartitions(t *testing.T) {
+	cfg := testConfig()
+	cfg.ClusterUID = "c"
+	cfg.RPCTimeout = 1200 * time.Millisecond
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	q := routeSnapshot(1, 1)
+	for i, id := range []string{"p1", "p2", "p3"} {
+		route := q.Partitions[0]
+		route.Index, route.PartitionUID, route.OwnerGroupUID = uint32(i+1), id, "owner-"+id
+		route.Ready = i < 2
+		q.Partitions = append(q.Partitions, route)
+	}
+	if _, err := c.cache.StoreIfNewer(q); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	want := []string{"p", "p1", "p2", "p1", "p2", "p", "p2", "p", "p1"}
+	rpc := &reviewClaimWaitRPC{waits: make(map[string]uint32), count: len(want), cancel: cancel}
+	c.rpc = rpc
+	c.Consumer().claimWorker(ctx, QueueRef{UID: q.QueueUID}, nil)
+	if !slices.Equal(rpc.partitions, want) {
+		t.Errorf("起始分区应随扫描轮次轮转: got=%v want=%v", rpc.partitions, want)
+	}
+	for _, id := range []string{q.Partitions[0].PartitionUID, "p1", "p2"} {
+		if rpc.waits[id] != 200 {
+			t.Errorf("分区 %s 的领取等待为 %d ms，期望 200 ms", id, rpc.waits[id])
+		}
+	}
+}
+
+type limitedClaimRPC struct {
+	recordingRPC
+	started   []time.Time
+	describes int
+	cancel    context.CancelFunc
+}
+
+func (r *limitedClaimRPC) Claim(context.Context, *apiv1.ClaimRequest) (*apiv1.ClaimResponse, error) {
+	r.started = append(r.started, time.Now())
+	if len(r.started) == 3 {
+		r.cancel()
+	}
+	return nil, status.Error(codes.ResourceExhausted, "capacity")
+}
+
+func (r *limitedClaimRPC) DescribeQueue(context.Context, *apiv1.DescribeQueueRequest) (*apiv1.DescribeQueueResponse, error) {
+	r.describes++
+	return nil, status.Error(codes.Unavailable, "unexpected discovery")
+}
+
+func TestClaimWorkerBacksOffWithoutRefreshingRouteWhenLimited(t *testing.T) {
+	cfg := testConfig()
+	cfg.ClusterUID = "c"
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	q := routeSnapshot(1, 1)
+	if _, err := c.cache.StoreIfNewer(q); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rpc := &limitedClaimRPC{cancel: cancel}
+	c.rpc = rpc
+	c.Consumer().claimWorker(ctx, QueueRef{UID: q.QueueUID}, nil)
+	if len(rpc.started) != 3 || rpc.describes != 0 {
+		t.Fatalf("限流应仅触发后续独立领取: claims=%d discoveries=%d", len(rpc.started), rpc.describes)
+	}
+	if delay := rpc.started[2].Sub(rpc.started[1]); delay < 95*time.Millisecond {
+		t.Fatalf("连续限流应延长退避: delay=%s", delay)
 	}
 }
 

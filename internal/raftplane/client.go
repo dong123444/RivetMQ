@@ -582,6 +582,40 @@ type HTTPError struct {
 	message    string
 }
 
+// ErrHandlerCapacity 表示对端在进入请求处理器前因容量保护返回 503。
+var ErrHandlerCapacity = errors.New("RaftPlane handler capacity exceeded")
+
+// ErrInvalidControlRequest 表示对端在执行之前拒绝了控制请求格式。
+var ErrInvalidControlRequest = errors.New("RaftPlane invalid control request")
+
+// ErrQueueRouteUnavailable 表示固定对端暂时不能提供线性一致的队列路由证明。
+var ErrQueueRouteUnavailable = errors.New("RaftPlane queue route read unavailable")
+
+// ErrControlProposalNotAdmitted 表示固定对端明确拒绝了安装提议，提议未进入 Raft。
+var ErrControlProposalNotAdmitted = errors.New("RaftPlane control proposal not admitted")
+
+const (
+	handlerCapacityExceeded = "handler capacity exceeded"
+	invalidControlRequest   = "invalid control request"
+	controlProposalRejected = "control proposal not admitted"
+	queueRouteUnavailable   = "queue route read unavailable"
+)
+
+func (e *HTTPError) Is(target error) bool {
+	switch target {
+	case ErrHandlerCapacity:
+		return e.StatusCode == http.StatusServiceUnavailable && e.message == handlerCapacityExceeded
+	case ErrInvalidControlRequest:
+		return e.StatusCode == http.StatusBadRequest && e.message == invalidControlRequest
+	case ErrControlProposalNotAdmitted:
+		return e.StatusCode == http.StatusConflict && e.message == controlProposalRejected
+	case ErrQueueRouteUnavailable:
+		return e.StatusCode == http.StatusServiceUnavailable && e.message == queueRouteUnavailable
+	default:
+		return false
+	}
+}
+
 func (e *HTTPError) Error() string {
 	return fmt.Sprintf("RaftPlane HTTP %d: %s", e.StatusCode, e.message)
 }

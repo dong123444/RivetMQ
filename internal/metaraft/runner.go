@@ -341,7 +341,7 @@ func Open(o Options) (*Runner, error) {
 			e = ErrBootstrapMismatch
 		}
 		if e == nil {
-			e = r.guardCall(metastore.FaultApply, func() error { return validatePreparedControlCatalog(s, *o.InitialCatalog) })
+			e = r.guardCall(metastore.FaultApply, "validate_initial_catalog", func() error { return validatePreparedControlCatalog(s, *o.InitialCatalog) })
 		}
 		if e != nil {
 			r.ioWG.Wait()
@@ -791,7 +791,7 @@ func (r *Runner) drainReady() error {
 		if e := validateReadyEntries(r.identity, rd.Entries); e != nil {
 			return r.stopWithFault(metastore.FaultCorrupt, e)
 		}
-		if e := r.guardCall(metastore.FaultIO, func() error { return r.wal.Persist(rd.HardState, rd.Entries) }); e != nil {
+		if e := r.guardCall(metastore.FaultIO, "persist_wal", func() error { return r.wal.Persist(rd.HardState, rd.Entries) }); e != nil {
 			return r.stopWithFault(metastore.FaultIO, e)
 		}
 		if len(rd.Entries) > 0 {
@@ -860,7 +860,7 @@ func (r *Runner) drainReady() error {
 			return r.stopWithFault(metastore.FaultApply, e)
 		}
 		if r.options.Hook != nil {
-			if e := r.guardCall(metastore.FaultIO, func() error { return r.options.Hook(metastore.BeforeAdvance) }); e != nil {
+			if e := r.guardCall(metastore.FaultIO, string(metastore.BeforeAdvance), func() error { return r.options.Hook(metastore.BeforeAdvance) }); e != nil {
 				return r.stopWithFault(metastore.FaultIO, e)
 			}
 		}
@@ -969,7 +969,7 @@ func (r *Runner) applyCommitted(e raftpb.Entry) error {
 		return errors.New("MetaRaft不支持 ConfChangeV2")
 	case raftpb.EntryNormal:
 		if len(e.Data) == 0 {
-			if err := r.guardCall(metastore.FaultApply, func() error { return r.store.Advance(e.Index, e.Term, nil) }); err != nil {
+			if err := r.guardCall(metastore.FaultApply, "apply_noop", func() error { return r.store.Advance(e.Index, e.Term, nil) }); err != nil {
 				return err
 			}
 		} else {
@@ -998,7 +998,7 @@ func (r *Runner) applyCommitted(e raftpb.Entry) error {
 				return errors.New("提议帧 Origin 无效")
 			}
 			var result meta.Result
-			err = r.guardCall(metastore.FaultApply, func() error {
+			err = r.guardCall(metastore.FaultApply, "apply_command", func() error {
 				var applyErr error
 				result, applyErr = r.store.ApplyCommand(e.Index, e.Term, f.Command)
 				return applyErr
@@ -1012,7 +1012,7 @@ func (r *Runner) applyCommitted(e raftpb.Entry) error {
 			if f.Origin.ReplicaID == r.identity.ReplicaID && f.Origin.RunID == r.runID {
 				if p, ok := r.pendingProposals[f.Origin.Sequence]; ok {
 					if r.options.Hook != nil {
-						if err = r.guardCall(metastore.FaultIO, func() error { return r.options.Hook(metastore.BeforeCompletion) }); err != nil {
+						if err = r.guardCall(metastore.FaultIO, string(metastore.BeforeCompletion), func() error { return r.options.Hook(metastore.BeforeCompletion) }); err != nil {
 							return err
 						}
 					}
@@ -1032,13 +1032,13 @@ func (r *Runner) applyCommitted(e raftpb.Entry) error {
 		return errors.New("WAL 含未知 entry 类型")
 	}
 	if conf != nil {
-		if err := r.guardCall(metastore.FaultApply, func() error { return r.store.Advance(e.Index, e.Term, conf) }); err != nil {
+		if err := r.guardCall(metastore.FaultApply, "apply_conf_change", func() error { return r.store.Advance(e.Index, e.Term, conf) }); err != nil {
 			return err
 		}
 		r.confState = cloneMetaConfState(*conf)
 	}
 	if r.recoveryCommit != 0 && e.Index == r.recoveryCommit {
-		if err := r.guardCall(metastore.FaultCorrupt, r.store.ValidateRecovery); err != nil {
+		if err := r.guardCall(metastore.FaultCorrupt, "validate_recovery", r.store.ValidateRecovery); err != nil {
 			return err
 		}
 		r.recoveryCommit = 0

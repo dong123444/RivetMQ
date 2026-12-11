@@ -31,6 +31,9 @@ func TestPartitionSummaryBindsLifecycleAndContainsOnlyCounts(t *testing.T) {
 		if err != nil || proof.Value.Outcome != dataquery.OutcomeOK || proof.Value.PartitionCounts.Available != 1 || proof.Value.Task != nil || len(proof.Value.Messages)+len(proof.Value.Terminals)+len(proof.Value.Audits) != 0 || proof.Value.Action != nil || proof.Value.Delivery != nil {
 			t.Fatal("摘要包含错误数据", err)
 		}
+		if proof.Value.ReadyHeadKnown || proof.Value.ReadyHead != (queue.Position{}) {
+			t.Fatalf("管理摘要包含内部队首观测字段: %+v", proof.Value)
+		}
 		if _, err := reader.ReadPartitionSummary(ctx, consistency, 2); !errors.Is(err, auth.ErrPermissionDenied) {
 			t.Fatal("不同生命周期摘要仍被释放", err)
 		}

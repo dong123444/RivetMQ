@@ -45,7 +45,7 @@ func TestSplitPublishPreservesOrdinalAcross32Chunk(t *testing.T) {
 	for i := range messages {
 		messages[i] = Message{ID: "message"}
 	}
-	batches, err := splitPublish(q, messages)
+	batches, err := splitPublish(q, normalizePublishTestMessages(t, messages))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,18 +54,43 @@ func TestSplitPublishPreservesOrdinalAcross32Chunk(t *testing.T) {
 	}
 }
 
+func TestSplitPublishUsesRaftCommandBudget(t *testing.T) {
+	messages := make([]Message, 8)
+	for i := range messages {
+		messages[i] = Message{ID: "large-message", Body: make([]byte, 128<<10),
+			Headers: []Header{{Key: "test", Value: strings.Repeat("<&", 100)}}}
+	}
+	batches, err := splitPublish(routeSnapshot(1, 1), normalizePublishTestMessages(t, messages))
+	if err != nil || len(batches) != 2 || len(batches[0]) != 5 || len(batches[1]) != 3 || batches[1][0] != 5 {
+		t.Fatalf("128 KiB 正文及 JSON 转义头部应按日志命令限额拆批: batches=%v err=%v", batches, err)
+	}
+}
+
 func TestSplitPublishUsesHashSlotMappedByPartitionIndex(t *testing.T) {
 	q := QueueDescription{ClusterUID: "c", QueueUID: "q", DefinitionRevision: 1, Partitions: []PartitionRoute{
 		{Index: 1, PartitionUID: "p1", OwnerGroupUID: "o1", PlacementEpoch: 1, Ready: true, LeaderEndpoint: "b", LeaderNodeUID: "n1", LeaderTerm: 1},
 		{Index: 0, PartitionUID: "p0", OwnerGroupUID: "o0", PlacementEpoch: 1, Ready: true, LeaderEndpoint: "a", LeaderNodeUID: "n0", LeaderTerm: 1},
 	}}
-	batches, err := splitPublish(q, []Message{{ID: "message-0"}, {ID: "message-1"}, {ID: "message-2"}})
+	batches, err := splitPublish(q, normalizePublishTestMessages(t, []Message{{ID: "message-0"}, {ID: "message-1"}, {ID: "message-2"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(batches) < 2 {
 		t.Fatalf("distinct routing keys should reach distinct indexed partitions, got %#v", batches)
 	}
+}
+
+func normalizePublishTestMessages(t *testing.T, messages []Message) []publishEnvelope {
+	t.Helper()
+	envelopes := make([]publishEnvelope, len(messages))
+	for i, message := range messages {
+		var err error
+		envelopes[i], err = normalizeMessage(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return envelopes
 }
 
 func TestPublishBatchStaticFailureReturnsNotSentForEveryOrdinal(t *testing.T) {

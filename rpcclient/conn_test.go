@@ -329,6 +329,93 @@ func TestInvokeCancellationAfterRequestIsUnknown(t *testing.T) {
 	}
 }
 
+func TestInvokeReusesTLSConnectionAcrossConcurrentCallsAndCancellation(t *testing.T) {
+	entered := make(chan struct{})
+	var requests, accepted atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(entered)
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", grpcContentType)
+		w.Header().Add("Trailer", "Grpc-Status")
+		_, _ = w.Write([]byte{0, 0, 0, 0, 0})
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	server.EnableHTTP2 = true
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	conn, err := New(Config{Endpoint: server.URL, TLS: testTLSConfig(server), APIKey: "test-key", MaxInflight: 2, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	invoke := func(ctx context.Context) error {
+		return conn.Invoke(ctx, "/test.Test/Unary", new(apiv1.DescribeClusterRequest), new(apiv1.DescribeClusterResponse))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- invoke(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("首个调用未到达服务端")
+	}
+	if err := invoke(context.Background()); err != nil {
+		t.Fatalf("并发调用失败: %v", err)
+	}
+	cancel()
+	if err := <-first; !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("已发送的调用取消后应返回 UNKNOWN: %v", err)
+	}
+	if err := invoke(context.Background()); err != nil {
+		t.Fatalf("单流取消后连接应继续可用: %v", err)
+	}
+	if accepted.Load() != 1 || requests.Load() != 3 {
+		t.Fatalf("三个调用应一次握手、各发送一次: connections=%d requests=%d", accepted.Load(), requests.Load())
+	}
+}
+
+func TestInvokeDoesNotReuseConnectionAfterVerifiedCertificateExpires(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", grpcContentType)
+		w.Header().Add("Trailer", "Grpc-Status")
+		_, _ = w.Write([]byte{0, 0, 0, 0, 0})
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	tlsConfig := testTLSConfig(server)
+	tlsConfig.Time = func() time.Time { return time.Unix(0, now.Load()) }
+	conn, err := New(Config{Endpoint: server.URL, TLS: tlsConfig, APIKey: "test-key", MaxInflight: 1, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	invoke := func() error {
+		return conn.Invoke(context.Background(), "/test.Test/Unary", new(apiv1.DescribeClusterRequest), new(apiv1.DescribeClusterResponse))
+	}
+	if err := invoke(); err != nil {
+		t.Fatal(err)
+	}
+	now.Store(server.Certificate().NotAfter.Add(time.Second).UnixNano())
+	if err := invoke(); !errors.Is(err, ErrNotSent) || requests.Load() != 1 {
+		t.Fatalf("证书过期后不得通过原连接发送新请求: err=%v requests=%d", err, requests.Load())
+	}
+}
+
 func TestInvokeInflightLimitRejectsWithoutQueuingExtraCall(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

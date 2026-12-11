@@ -12,21 +12,29 @@ import (
 )
 
 const (
+	// 已含节点级领取请求计数的固定结果序列。
 	metricBaseSeriesBudget  = 382
 	metricScopeSeriesBudget = 30
 	minSeriesLimit          = metricBaseSeriesBudget + metricScopeSeriesBudget
+	extendedSeriesBudget    = (len(claimLatencyResults)+1)*(len(publicRequestBuckets)+3) + len(claimLimitReasons) + 2 + len(claimRejectActiveBuckets) + 3
 )
 
 var (
 	ErrSnapshotInvalid   = errors.New("telemetry snapshot无效")
 	operationValues      = []string{"publish", "claim", "renew", "ack", "nack", "expire", "redrive", "settlement", "query", "raft_apply", "snapshot", "repair", "admission"}
 	resultValues         = []string{"applied", "rejected", "unknown", "failed", "accepted", "not_leader", "node_overloaded", "apply_backpressure", "too_many_waiters", "rate_limited"}
-	dropSignals          = []string{"event", "trace", "log", "metrics"}
-	operationBuckets     = []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1}
-	deliveryCountBuckets = []float64{1, 2, 3, 5, 10}
-	storageStages        = []string{"wal_sync", "body_append", "db_transaction"}
-	admissionReasons     = []string{"pending_entries", "pending_bytes", "apply_lag_soft", "apply_lag_hard", "node_publish_bytes"}
-	storageFailureKinds  = []string{"body_read", "body_missing", "body_write", "body_corrupt", "body_reference", "wal_sync", "db_transaction", "snapshot_transfer", "snapshot_install"}
+	claimRequestResults  = [...]string{"delivered", "empty", "resource_exhausted", "deadline_exceeded", "canceled", "not_leader", "unavailable", "unknown", "internal", "rejected", "unauthenticated", "permission_denied", "invalid_argument", "response_too_small"}
+	claimLatencyResults  = [...]string{"delivered", "empty", "resource_exhausted", "other"}
+	claimLimitReasons    = [...]string{"listener", "metadata", "waiters", "readers", "active_bytes", "authority_bytes", "candidate_bytes", "body_bytes", "owner_capacity", "meta", "authority", "other"}
+	publicRequestBuckets = [...]float64{0.005, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60}
+	// 领取字节预算拒绝时刻的活动占用直方图，覆盖 1 MiB 至 64 MiB 节点预算上限。
+	claimRejectActiveBuckets = [...]float64{1 << 20, 4 << 20, 8 << 20, 16 << 20, 32 << 20, 48 << 20, 56 << 20, 60 << 20, 62 << 20, 64 << 20}
+	dropSignals              = []string{"event", "trace", "log", "metrics"}
+	operationBuckets         = []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1}
+	deliveryCountBuckets     = []float64{1, 2, 3, 5, 10}
+	storageStages            = []string{"wal_sync", "body_append", "db_transaction"}
+	admissionReasons         = []string{"pending_entries", "pending_bytes", "apply_lag_soft", "apply_lag_hard", "node_publish_bytes"}
+	storageFailureKinds      = []string{"body_read", "body_missing", "body_write", "body_corrupt", "body_reference", "wal_sync", "db_transaction", "snapshot_transfer", "snapshot_install"}
 )
 
 type scopeKey struct {
@@ -40,19 +48,28 @@ type metricSnapshot struct {
 }
 
 type metricSet struct {
-	identity          Identity
-	seriesLimit       int
-	maxScopes         int
-	drop              func(string)
-	operations        *prometheus.CounterVec
-	latency           *prometheus.HistogramVec
-	dropped           *prometheus.CounterVec
-	deliveryCount     prometheus.Histogram
-	storageStage      *prometheus.HistogramVec
-	leaseExpired      prometheus.Counter
-	lateACK           *prometheus.CounterVec
-	admissionRejected *prometheus.CounterVec
-	storageFailures   *prometheus.CounterVec
+	identity           Identity
+	seriesLimit        int
+	maxScopes          int
+	drop               func(string)
+	operations         *prometheus.CounterVec
+	claimRequests      *prometheus.CounterVec
+	claimRequestCounts map[string]prometheus.Counter
+	claimLatency       *prometheus.HistogramVec
+	claimLimited       *prometheus.CounterVec
+	claimLimitCounts   map[string]prometheus.Counter
+	claimRejectActive  prometheus.Histogram
+	claimPeakBytesDesc *prometheus.Desc
+	metaTopologyRead   prometheus.Histogram
+	metaTopologyRetry  prometheus.Counter
+	latency            *prometheus.HistogramVec
+	dropped            *prometheus.CounterVec
+	deliveryCount      prometheus.Histogram
+	storageStage       *prometheus.HistogramVec
+	leaseExpired       prometheus.Counter
+	lateACK            *prometheus.CounterVec
+	admissionRejected  *prometheus.CounterVec
+	storageFailures    *prometheus.CounterVec
 
 	raftLeaderDesc                 *prometheus.Desc
 	raftTermDesc                   *prometheus.Desc
@@ -92,21 +109,44 @@ type metricSet struct {
 
 func newMetricSet(identity Identity, seriesLimit int, drop func(string)) *metricSet {
 	constLabels := prometheus.Labels{"cluster_uid": identity.ClusterUID, "node_uid": identity.NodeUID, "component": identity.Component, "environment": identity.Environment}
+	baseBudget := metricBaseSeriesBudget
+	// 旧的极小预算仍能启动并保留已有序列，容量足够时预留整组新增节点指标。
+	extended := seriesLimit >= minSeriesLimit+extendedSeriesBudget
+	if extended {
+		baseBudget += extendedSeriesBudget
+	}
 	m := &metricSet{
-		identity:          identity,
-		seriesLimit:       seriesLimit,
-		maxScopes:         (seriesLimit - metricBaseSeriesBudget) / metricScopeSeriesBudget,
-		drop:              drop,
-		scopes:            make(map[scopeKey]struct{}),
-		operations:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_operation_total", Help: "操作完成数，result为固定业务结果码。", ConstLabels: constLabels}, []string{"operation", "result"}),
-		latency:           prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "rivetmq_operation_duration_seconds", Help: "操作完成耗时。", Buckets: operationBuckets, ConstLabels: constLabels}, []string{"operation"}),
-		dropped:           prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_telemetry_dropped_total", Help: "因遥测预算、writer或exporter错误丢弃的遥测事件。", ConstLabels: constLabels}, []string{"signal"}),
-		deliveryCount:     prometheus.NewHistogram(prometheus.HistogramOpts{Name: "rivetmq_delivery_count", Help: "真实Claim成功交付时的delivery count分布。", Buckets: deliveryCountBuckets, ConstLabels: constLabels}),
-		storageStage:      prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "rivetmq_storage_stage_duration_seconds", Help: "独立存储I/O阶段耗时，不计入操作次数。", Buckets: operationBuckets, ConstLabels: constLabels}, []string{"stage"}),
-		leaseExpired:      prometheus.NewCounter(prometheus.CounterOpts{Name: "rivetmq_lease_expired_total", Help: "实际Expire状态机应用次数。", ConstLabels: constLabels}),
-		lateACK:           prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_late_ack_total", Help: "匹配已保存late-ACK token的实际接受或拒绝次数。", ConstLabels: constLabels}, []string{"result"}),
-		admissionRejected: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_admission_rejected_total", Help: "按固定原因统计的准入拒绝次数。", ConstLabels: constLabels}, []string{"reason"}),
-		storageFailures:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_storage_failure_total", Help: "按实际检测点统计的存储失败。", ConstLabels: constLabels}, []string{"kind"}),
+		identity:           identity,
+		seriesLimit:        seriesLimit,
+		maxScopes:          (seriesLimit - baseBudget) / metricScopeSeriesBudget,
+		drop:               drop,
+		scopes:             make(map[scopeKey]struct{}),
+		operations:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_operation_total", Help: "操作完成数，result为固定业务结果码。", ConstLabels: constLabels}, []string{"operation", "result"}),
+		claimRequests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_claim_requests_total", Help: "公开 Claim RPC 按最终结果统计的请求数，每次调用只计一次。", ConstLabels: constLabels}, []string{"result"}),
+		claimRequestCounts: make(map[string]prometheus.Counter, len(claimRequestResults)),
+		latency:            prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "rivetmq_operation_duration_seconds", Help: "操作完成耗时。", Buckets: operationBuckets, ConstLabels: constLabels}, []string{"operation"}),
+		dropped:            prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_telemetry_dropped_total", Help: "因遥测预算、writer或exporter错误丢弃的遥测事件。", ConstLabels: constLabels}, []string{"signal"}),
+		deliveryCount:      prometheus.NewHistogram(prometheus.HistogramOpts{Name: "rivetmq_delivery_count", Help: "真实Claim成功交付时的delivery count分布。", Buckets: deliveryCountBuckets, ConstLabels: constLabels}),
+		storageStage:       prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "rivetmq_storage_stage_duration_seconds", Help: "独立存储I/O阶段耗时，不计入操作次数。", Buckets: operationBuckets, ConstLabels: constLabels}, []string{"stage"}),
+		leaseExpired:       prometheus.NewCounter(prometheus.CounterOpts{Name: "rivetmq_lease_expired_total", Help: "实际Expire状态机应用次数。", ConstLabels: constLabels}),
+		lateACK:            prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_late_ack_total", Help: "匹配已保存late-ACK token的实际接受或拒绝次数。", ConstLabels: constLabels}, []string{"result"}),
+		admissionRejected:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_admission_rejected_total", Help: "按固定原因统计的准入拒绝次数。", ConstLabels: constLabels}, []string{"reason"}),
+		storageFailures:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_storage_failure_total", Help: "按实际检测点统计的存储失败。", ConstLabels: constLabels}, []string{"kind"}),
+	}
+	if extended {
+		m.claimLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "rivetmq_claim_request_duration_seconds", Help: "公开 Claim RPC 耗时，按固定结果类别分组。", Buckets: publicRequestBuckets[:], ConstLabels: constLabels}, []string{"result"})
+		m.claimLimited = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "rivetmq_claim_limited_total", Help: "公开 Claim RPC 按原因统计的限流次数。", ConstLabels: constLabels}, []string{"reason"})
+		m.claimPeakBytesDesc = prometheus.NewDesc("rivetmq_claim_active_bytes_peak", "节点启动以来领取共享预算的最高预留字节数。", nil, constLabels)
+		m.claimRejectActive = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "rivetmq_claim_reject_active_bytes", Help: "领取字节预算拒绝时刻的活动预留字节占用分布。", Buckets: claimRejectActiveBuckets[:], ConstLabels: constLabels})
+		m.metaTopologyRead = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "rivetmq_meta_topology_read_duration_seconds", Help: "公开请求读取 Meta 拓扑的总耗时，包含退避与重试。", Buckets: publicRequestBuckets[:], ConstLabels: constLabels})
+		m.metaTopologyRetry = prometheus.NewCounter(prometheus.CounterOpts{Name: "rivetmq_meta_topology_read_retries_total", Help: "公开请求实际发出的 Meta 拓扑读取重试次数。", ConstLabels: constLabels})
+		for _, result := range claimLatencyResults {
+			m.claimLatency.WithLabelValues(result)
+		}
+		m.claimLimitCounts = make(map[string]prometheus.Counter, len(claimLimitReasons))
+		for _, reason := range claimLimitReasons {
+			m.claimLimitCounts[reason] = m.claimLimited.WithLabelValues(reason)
+		}
 	}
 	labels := []string{"queue_uid", "partition_uid"}
 	m.raftLeaderDesc = prometheus.NewDesc("rivetmq_raft_leader", "本副本是否为Raft Leader。", nil, constLabels)
@@ -142,6 +182,9 @@ func newMetricSet(identity Identity, seriesLimit int, drop func(string)) *metric
 	for _, stage := range storageStages {
 		m.storageStage.WithLabelValues(stage)
 	}
+	for _, result := range claimRequestResults {
+		m.claimRequestCounts[result] = m.claimRequests.WithLabelValues(result)
+	}
 	m.lateACK.WithLabelValues("accepted")
 	m.lateACK.WithLabelValues("rejected")
 	for _, reason := range admissionReasons {
@@ -155,7 +198,11 @@ func newMetricSet(identity Identity, seriesLimit int, drop func(string)) *metric
 }
 
 func (m *metricSet) register(registry *prometheus.Registry) error {
-	for _, collector := range []prometheus.Collector{m.operations, m.latency, m.dropped, m.deliveryCount, m.storageStage, m.leaseExpired, m.lateACK, m.admissionRejected, m.storageFailures} {
+	collectors := []prometheus.Collector{m.operations, m.claimRequests, m.latency, m.dropped, m.deliveryCount, m.storageStage, m.leaseExpired, m.lateACK, m.admissionRejected, m.storageFailures}
+	if m.claimLatency != nil {
+		collectors = append(collectors, m.claimLatency, m.claimLimited, m.claimRejectActive, m.metaTopologyRead, m.metaTopologyRetry)
+	}
+	for _, collector := range collectors {
 		if err := registry.Register(collector); err != nil {
 			return err
 		}
@@ -164,6 +211,9 @@ func (m *metricSet) register(registry *prometheus.Registry) error {
 }
 
 func (m *metricSet) Describe(ch chan<- *prometheus.Desc) {
+	if m.claimPeakBytesDesc != nil {
+		ch <- m.claimPeakBytesDesc
+	}
 	for _, desc := range []*prometheus.Desc{
 		m.raftLeaderDesc, m.raftTermDesc, m.raftLocalElectionsDesc, m.raftQuorumConfirmedDesc,
 		m.raftIndexDesc, m.partitionRaftIndexDesc, m.partitionLocalElectionsDesc, m.partitionQuorumConfirmedDesc, m.resourceBlockedDesc,
@@ -194,6 +244,9 @@ func (m *metricSet) Collect(ch chan<- prometheus.Metric) {
 	now := time.Now()
 	constant(m.raftLeaderDesc, boolFloat(n.Leader))
 	constant(m.raftTermDesc, float64(n.Term))
+	if m.claimPeakBytesDesc != nil {
+		constant(m.claimPeakBytesDesc, float64(n.ClaimPeakBytes))
+	}
 	ch <- prometheus.MustNewConstMetric(m.raftLocalElectionsDesc, prometheus.CounterValue, float64(n.LocalElections))
 	if n.QuorumKnown && freshQuorum(n.QuorumExpiresAt, now) {
 		constant(m.raftQuorumConfirmedDesc, 1)
@@ -269,6 +322,8 @@ func (m *metricSet) Collect(ch chan<- prometheus.Metric) {
 			} {
 				constant(m.queueOldestAgeDesc, age, append(labels, state)...)
 			}
+		} else if part.OldestAvailableAgeKnown && freshOptional(part.TaskCountsExpiresAt, now) {
+			constant(m.queueOldestAgeDesc, part.OldestAvailableSeconds, append(labels, "available")...)
 		}
 		collectStorageMetrics(now, part.StorageExpiresAt, part.StorageBytesKnown,
 			[]storageMetricValue{

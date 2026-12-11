@@ -1,6 +1,9 @@
 package raftplane
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/dong123444/RivetMQ/internal/meta"
@@ -8,6 +11,47 @@ import (
 	"github.com/dong123444/RivetMQ/internal/metastore"
 	"github.com/dong123444/RivetMQ/internal/queue"
 )
+
+type unavailableRouteReadHandler struct {
+	testNetworkHandler
+	err error
+}
+
+func (h *unavailableRouteReadHandler) Control(context.Context, string, Header, ControlRequest) (ControlResponse, error) {
+	return ControlResponse{}, h.err
+}
+
+func TestControlQueueRouteReadPreservesTransientStatusOverMutualTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		query    metastore.Query
+		cause    error
+		wantHTTP int
+	}{
+		{"leader-changed", metastore.Query{Kind: metastore.QueryQueueDataRoute, QueueUID: "queue-data"}, metaraft.ErrNotLeader, http.StatusServiceUnavailable},
+		{"lost-read-quorum", metastore.Query{Kind: metastore.QueryQueueDataRoute, QueueUID: "queue-data"}, metaraft.ErrUnknown, http.StatusServiceUnavailable},
+		{"verification-error", metastore.Query{Kind: metastore.QueryQueueDataRoute, QueueUID: "queue-data"}, errors.New("校验失败"), http.StatusConflict},
+		{"unrelated-query", metastore.Query{Kind: metastore.QueryClusterNodes}, metaraft.ErrNotLeader, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, identity := testLiveServer(t, &unavailableRouteReadHandler{err: tc.cause})
+			client, err := NewClient(identity, Limits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close(context.Background()) })
+			h := networkHeader()
+			_, err = client.Control(context.Background(), h, ControlRequest{Kind: ControlMetaQuery, Nonce: h.Nonce, Query: &tc.query})
+			var status *HTTPError
+			if !errors.As(err, &status) || status.StatusCode != tc.wantHTTP {
+				t.Fatalf("读取失败的 HTTP 状态不符: err=%v want=%d", err, tc.wantHTTP)
+			}
+			if errors.Is(err, ErrQueueRouteUnavailable) != (tc.wantHTTP == http.StatusServiceUnavailable) {
+				t.Fatalf("队列路由暂不可用分类不符: %v", err)
+			}
+		})
+	}
+}
 
 func TestControlMetaQueryAllowsClusterNodesAndPagedWorkflows(t *testing.T) {
 	header := securityHeader()
@@ -97,5 +141,17 @@ func TestControlMetaQueryRejectsValidInternalDataPlan(t *testing.T) {
 	}
 	if err := validateControlRequest(ControlRequest{Kind: ControlMetaQuery, Nonce: header.Nonce, Query: &query}, header); err == nil {
 		t.Fatal("内部DATA规划被加入通用网络Meta查询")
+	}
+}
+func TestControlMetaQueryQueueDataRouteIsInternal(t *testing.T) {
+	header := securityHeader()
+	query := metastore.Query{Kind: metastore.QueryQueueDataRoute, QueueUID: "queue-data"}
+	request := ControlRequest{Kind: ControlMetaQuery, Nonce: header.Nonce, Query: &query}
+	if err := validateControlRequest(request, header); err != nil {
+		t.Fatal(err)
+	}
+	query.ManagementClaim = meta.ServiceClaim{ClusterUID: meta.ClusterUID(header.Scope.ClusterUID)}
+	if err := validateControlRequest(request, header); err == nil {
+		t.Fatal("数据路由查询不能携带管理来源")
 	}
 }

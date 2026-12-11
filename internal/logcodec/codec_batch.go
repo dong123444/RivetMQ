@@ -8,12 +8,43 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
+	"time"
 
 	"github.com/dong123444/RivetMQ/internal/queue"
 )
 
 const maxBatchCommandJSONBytes = 1 << 20
+
+// PublishBatchEnvelopeBudget 按最大策略编码开销预留固定字段，返回可用于消息数组内容的字节数。
+func PublishBatchEnvelopeBudget(queueUID queue.QueueUID, partitionUID queue.PartitionUID) (int, error) {
+	policy := queue.DefaultTaskPolicy(math.MaxUint64)
+	policy.MaxDeliveryAttempts = math.MaxUint32
+	policy.RetryMultiplier = math.MaxUint32
+	policy.MaxMessageBytes = math.MaxUint32
+	policy.LeaseDuration = time.Hour
+	policy.RetryBaseDelay = math.MaxInt64
+	policy.RetryMaxDelay = math.MaxInt64
+	policy.TerminalResultRetention = math.MaxInt64
+	policy.RedriveCooldown = 24 * time.Hour
+	command := queue.BatchCommand{Kind: queue.CmdPublishBatch, QueueUID: queueUID, PartitionUID: partitionUID,
+		Publish: &queue.PublishBatchInput{Policy: policy, Envelopes: []queue.MessageEnvelope{}}}
+	size, err := batchCommandJSONSize(command)
+	if err != nil {
+		return 0, err
+	}
+	return maxBatchCommandJSONBytes - size, nil
+}
+
+// PublishEnvelopeJSONSize 用日志编码器的规则计入转义字符和 Base64 正文，不生成 JSON 或复制正文。
+func PublishEnvelopeJSONSize(envelope queue.MessageEnvelope) (int, error) {
+	counter := jsonSizeCounter{limit: maxBatchCommandJSONBytes}
+	if err := counter.value(reflect.ValueOf(envelope)); err != nil {
+		return 0, err
+	}
+	return counter.size, nil
+}
 
 // CheckBatchCommandBudget 在编码前以有界遍历计算规范批次命令 JSON 大小，不复制正文。
 func CheckBatchCommandBudget(command queue.BatchCommand) error {

@@ -183,8 +183,55 @@ func TestServicePartitionStatusIOLocalFollower(t *testing.T) {
 	}
 }
 
+func TestPartitionStatusAllowsManagementReadDuringObservation(t *testing.T) {
+	id := runnerIdentity([]uint64{1}, 1)
+	target := capabilityWALInput(id).Target
+	gate, session := partitionGateFixture(t, target, meta.AuthorityData)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	ctx, r := openPartitionServiceRunner(t, id, target, gate, nil, nil, func(point storage.Point) error {
+		if point == "after_partition_status_query" && held.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+		return nil
+	})
+	query := dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: dataquery.ConsistencyEventual}
+	done := make(chan error, 1)
+	go func() { _, err := r.ReadData(ctx, query); done <- err }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("状态扫描没有进入受控阶段: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	claim, err := r.ClaimAuthorized(ctx, session, claimBudgetRequest(t, 1, 0))
+	if err != nil || len(claim.Deliveries) != 1 {
+		t.Fatalf("状态扫描在途时应仍能领取: deliveries=%d error=%v", len(claim.Deliveries), err)
+	}
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	proof, err := r.ReadPartitionSummary(short, dataquery.ConsistencyLinearizable, 1)
+	if err != nil || proof.ReadIndex == 0 || proof.AppliedIndex < proof.ReadIndex || proof.Value.PartitionCounts.Leased != 1 {
+		t.Fatalf("观测未释放时管理查询应返回已应用的领取状态: proof=%+v err=%v", proof, err)
+	}
+	unblock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestServicePartitionStatusIOSnapshotAndRelease(t *testing.T) {
-	for _, mode := range []string{"snapshot", "cancel", "close", "budget"} {
+	for _, mode := range []string{"snapshot", "cancel", "close"} {
 		t.Run(mode, func(t *testing.T) {
 			id := runnerIdentity([]uint64{1}, 1)
 			target := capabilityWALInput(id).Target
@@ -203,17 +250,6 @@ func TestServicePartitionStatusIOSnapshotAndRelease(t *testing.T) {
 			callCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			query := dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: dataquery.ConsistencyEventual}
-			if mode == "budget" {
-				if !r.options.ClaimBudget.acquireBytes(1) {
-					t.Fatal("预留失败")
-				}
-				defer r.options.ClaimBudget.releaseBytes(1)
-				proof, err := r.ReadData(ctx, query)
-				if !errors.Is(err, ErrNotAdmitted) || proof.AppliedIndex != 0 {
-					t.Fatal("扫描预算不足未拒绝", err)
-				}
-				return
-			}
 			type result struct {
 				proof DataReadProof
 				err   error
@@ -252,8 +288,11 @@ func TestServicePartitionStatusIOSnapshotAndRelease(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, active := r.options.ClaimBudget.Snapshot(); active != serviceStatusReadBytes {
-				t.Fatal("扫描未退出就归还预算", active)
+			serviceReaderBudget.Lock()
+			readers := serviceReaderBudget.active[r.options.ClaimBudget]
+			serviceReaderBudget.Unlock()
+			if readers != 1 {
+				t.Fatalf("状态读取完成前应保留读取名额: readers=%d", readers)
 			}
 			unblock()
 			select {
@@ -285,6 +324,12 @@ func TestServicePartitionStatusIOSnapshotAndRelease(t *testing.T) {
 			}
 			if _, active := r.options.ClaimBudget.Snapshot(); active != 0 {
 				t.Fatal("扫描退出仍有预算", active)
+			}
+			serviceReaderBudget.Lock()
+			readers = serviceReaderBudget.active[r.options.ClaimBudget]
+			serviceReaderBudget.Unlock()
+			if readers != 0 {
+				t.Fatalf("状态读取退出后应归还读取名额: readers=%d", readers)
 			}
 		})
 	}

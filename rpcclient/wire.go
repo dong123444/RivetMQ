@@ -3,7 +3,6 @@ package rpcclient
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel/propagation"
-	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -40,17 +38,7 @@ func requestMetadataSize(target *url.URL, method, apiKey string, ctx context.Con
 	return requestMetadataSizeURL(target, method, apiKey, ctx)
 }
 
-func (c *Conn) roundTripOnce(ctx context.Context, tlsConn *tls.Conn, method string, frame []byte, response proto.Message) error {
-	transport := &http2.Transport{
-		DisableCompression: true,
-		MaxHeaderListSize:  uint32(c.config.MaxMetadataBytes),
-	}
-	clientConn, err := transport.NewClientConn(tlsConn)
-	if err != nil {
-		return ErrNotSent
-	}
-	defer clientConn.Close()
-
+func (c *Conn) roundTripOnce(ctx context.Context, method string, frame []byte, response proto.Message) error {
 	requestURL := *c.target
 	requestURL.Path = method
 	requestURL.RawPath = ""
@@ -70,7 +58,11 @@ func (c *Conn) roundTripOnce(ctx context.Context, tlsConn *tls.Conn, method stri
 	for name, value := range traceContextHeaders(ctx) {
 		req.Header.Set(name, value[0])
 	}
-	// 唯一的 HTTP/2 unary 发送点。本调用禁止 client pool、Transport.RoundTrip 和重连循环。
+	clientConn, err := c.reserveConnection(ctx)
+	if err != nil {
+		return err
+	}
+	// 直接使用选中的连接发送一次，保留失败后的未知结果语义。
 	resp, err := clientConn.RoundTrip(req)
 	if err != nil {
 		return ErrOutcomeUnknown

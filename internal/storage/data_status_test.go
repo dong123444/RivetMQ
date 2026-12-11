@@ -2,12 +2,49 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/dong123444/RivetMQ/internal/dataquery"
 	"github.com/dong123444/RivetMQ/internal/queue"
 	"go.etcd.io/bbolt"
 )
+
+func BenchmarkPartitionStatus(b *testing.B) {
+	store, body := stateFixture(b)
+	const batchSize, batches = 25, 40
+	for batch := 0; batch < batches; batch++ {
+		envelopes := make([]queue.MessageEnvelope, batchSize)
+		for i := range envelopes {
+			envelopes[i] = queue.MessageEnvelope{Metadata: queue.EnvelopeMetadata{MessageID: fmt.Sprintf("status-%d-%d", batch, i)}, Body: []byte("fixture")}
+		}
+		result, err := applyKernelBatchCommand(store, raftEntry(uint64(batch+2)), queue.BatchCommand{
+			Kind: queue.CmdPublishBatch, QueueUID: store.identity.Scope.QueueUID, PartitionUID: store.identity.Scope.PartitionUID,
+			Publish: &queue.PublishBatchInput{Policy: queue.DefaultTaskPolicy(1), Envelopes: envelopes},
+		}, body)
+		if err != nil || len(result.Result.Items) != batchSize {
+			b.Fatalf("无法准备状态计数基准数据: %v", err)
+		}
+	}
+	q := dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: dataquery.ConsistencyEventual}
+	for _, test := range []struct {
+		name string
+		read func() (StateMeta, queue.QueueState, dataquery.Value, error)
+	}{
+		{"scan", func() (StateMeta, queue.QueueState, dataquery.Value, error) { return store.QueryData(q) }},
+		{"committed", store.ReadCommittedPartitionStatus},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _, result, err := test.read()
+				if err != nil || result.Outcome != dataquery.OutcomeOK || result.PartitionCounts.Available != batches*batchSize {
+					b.Fatalf("计数错误: %+v %v", result, err)
+				}
+			}
+		})
+	}
+}
 
 func TestDataQueryPartitionStatusReturnsAppliedStateCounts(t *testing.T) {
 	store, body := stateFixture(t)
@@ -21,6 +58,9 @@ func TestDataQueryPartitionStatusReturnsAppliedStateCounts(t *testing.T) {
 	}
 	if value.Outcome != dataquery.OutcomeOK || value.PartitionCounts.Available != 1 || meta.AppliedIndex != 2 {
 		t.Fatalf("分区计数未对应同事务 applied 状态: meta=%+v value=%+v", meta, value)
+	}
+	if !value.ReadyHeadKnown || value.ReadyHead != (queue.Position{Index: 2}) {
+		t.Fatalf("队首应来自同一事务的 ready 索引: %+v", value.ReadyHead)
 	}
 }
 
@@ -54,6 +94,9 @@ func TestDataQueryPartitionStatusBudgetNeverReturnsPartialCounts(t *testing.T) {
 				}
 				if value.Outcome != dataquery.OutcomeBudgetExceeded || value.PartitionCounts != (dataquery.PartitionCounts{}) {
 					return errors.New("超预算查询必须丢弃所有部分计数")
+				}
+				if !value.ReadyHeadKnown || value.ReadyHead != (queue.Position{Index: 2}) {
+					return errors.New("任务计数超预算时应保留独立读取的队首位置")
 				}
 				return nil
 			})

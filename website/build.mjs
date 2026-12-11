@@ -10,8 +10,8 @@ const site = [
   ["/", "首页", "面向 Go 后端的分布式任务队列。将 Webhook 等后台任务持久化，按策略重试，并查询单条任务状态。"],
   ["/quickstart/", "快速开始", "从源码启动临时节点，用 Go SDK 发布、消费并核对一条任务。"],
   ["/tutorials/", "教程", "用 Go SDK 练习发布任务、竞争消费、失败重试和结果核对。"],
-  ["/docs/", "文档", "按开发、部署和运维任务查阅 RivetMQ 2.0 文档。"],
-  ["/releases/", "版本", "下载 RivetMQ 2.0 源码，查看运行环境和兼容性说明。"],
+  ["/docs/", "文档", "按开发、部署和运维任务查阅 RivetMQ 2.1 文档。"],
+  ["/releases/", "版本", "下载 RivetMQ 2.1 源码，查看运行环境和兼容性说明。"],
   ["/community/", "社区", "了解如何反馈问题、参与项目和报告安全问题。"],
 ];
 
@@ -87,7 +87,7 @@ function article(route, title, description, content) {
       <nav class="breadcrumbs" aria-label="当前位置"><a href="/">首页</a>
         ${isDocChapter ? '<span aria-hidden="true">/</span><a href="/docs/">文档</a>' : ""}
         <span aria-hidden="true">/</span><span aria-current="page">${title}</span></nav>
-      <p class="page-edition">RivetMQ 2.0</p>
+      <p class="page-edition">RivetMQ 2.1</p>
       <h1 id="page-title">${title}</h1>
       <p class="page-intro">${escapeHTML(description)}</p>
       ${content}

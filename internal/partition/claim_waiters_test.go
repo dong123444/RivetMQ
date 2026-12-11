@@ -194,7 +194,7 @@ func TestClaimWaitersRemainFIFOAndEmptyWaitUsesNoActiveBytes(t *testing.T) {
 	waitForBudget(0)
 }
 
-func TestClaimWaiterCannotRebindLifecycleEpochBeforeCandidateAppears(t *testing.T) {
+func TestClaimWaiterCannotRebindLifecycleEpochDuringCandidateRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	budget := NewClaimBudget()
@@ -223,6 +223,19 @@ func TestClaimWaiterCannotRebindLifecycleEpochBeforeCandidateAppears(t *testing.
 	}()
 	if err := r.Campaign(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// 放入现有任务，使候选读取可被阻塞并与生命周期切换交错。
+	initial, err := proposeFixtureBatch(r, ctx, testBatchPublish("before-lifecycle-change"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case outcome := <-initial.Done:
+		if outcome.Err != nil || len(outcome.Result.Items) != 1 || outcome.Result.Items[0].Code != queue.CodeApplied {
+			t.Fatalf("epoch变化前准备任务失败：%+v", outcome)
+		}
+	case <-ctx.Done():
+		t.Fatal("epoch变化前发布超时")
 	}
 	request, err := apicontract.NormalizeClaim(&apiv1.ClaimRequest{Target: &apiv1.QueueTarget{ClusterUid: "c", QueueUid: "q", PartitionUid: "p", PlacementEpoch: 1}, MaxMessages: 1, WaitTimeoutMs: 5000, MaxResponseBytes: 4 << 20})
 	if err != nil {
@@ -258,13 +271,13 @@ func TestClaimWaiterCannotRebindLifecycleEpochBeforeCandidateAppears(t *testing.
 		}
 	}
 	// Fence在候选读取进行中提交会改变serviceReadFenceVersion；旧读取必须作废，
-	// 并以ErrNotReady拒绝，不能把新生命周期候选绑定给旧waiter。
+	// 并以ErrNotReady拒绝，不能用旧waiter领取任务。
 	close(release)
 	select {
 	case got := <-answerCh:
 		assertLifecycleDenied(got)
 	case <-ctx.Done():
-		t.Fatal("空候选读取未因旧生命周期固定而拒绝")
+		t.Fatal("候选读取未因旧生命周期固定而拒绝")
 	}
 	if err := refreshFixtureLifecycle(ctx, r, 2, queue.ModeActive); err != nil {
 		t.Fatal(err)

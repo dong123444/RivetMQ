@@ -57,7 +57,7 @@ func readBootstrapSeeds(ctx context.Context, seeds []metastore.Peer, read func(c
 				return response, nil
 			}
 			failures = errors.Join(failures, fmt.Errorf("controller %s引导读取失败: %w", seed.NodeUID, err))
-			if retryableBootstrapRead(err) {
+			if retryableRaftPlaneRead(err) {
 				next = append(next, seed)
 			}
 		}
@@ -76,7 +76,7 @@ func readBootstrapSeeds(ctx context.Context, seeds []metastore.Peer, read func(c
 	return raftplane.BootstrapResponse{}, failures
 }
 
-func retryableBootstrapRead(err error) bool {
+func retryableRaftPlaneRead(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
 		return true
 	}

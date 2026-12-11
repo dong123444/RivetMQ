@@ -49,6 +49,7 @@ type Runtime struct {
 	budget                      *raftplane.ConnectionBudget
 	claimBudget                 *partition.ClaimBudget
 	dataReadSlots               chan struct{}
+	publicTopologyReads         publicTopologyReads
 	metaCapabilitySlots         chan struct{}
 	dataServiceSlots            chan struct{}
 	dataReadBytes               atomic.Uint64
@@ -116,16 +117,20 @@ type Runtime struct {
 	admissionLimits    *partition.AdmissionLimits
 	publishBudget      *partition.PublishBudget
 	snapshotBudget     *partition.SnapshotBudget
-	serverClosed       bool
-	metaClosed         bool
-	transportClosed    bool
-	clientClosed       bool
-	budgetClosed       bool
-	dataState          *bbolt.DB
-	dataStateCloseErr  error
-	nodeState          *nodeState
-	dataJournalMu      sync.Mutex
-	dataJournalErr     error
+	// 快照周期维护状态：snapshotMaintainMu保护各分区空闲计数，snapshotLastTick记录上一轮apply位点。
+	snapshotMaintainMu   sync.Mutex
+	snapshotLastTick     map[logcodec.Scope]snapshotTickState
+	snapshotLastMaintErr map[string]string
+	serverClosed         bool
+	metaClosed           bool
+	transportClosed      bool
+	clientClosed         bool
+	budgetClosed         bool
+	dataState            *bbolt.DB
+	dataStateCloseErr    error
+	nodeState            *nodeState
+	dataJournalMu        sync.Mutex
+	dataJournalErr       error
 }
 
 type managedGroup struct {
@@ -181,7 +186,7 @@ func Open(ctx context.Context, options Options) (*Runtime, error) {
 		return nil, errors.Join(fmt.Errorf("生成节点BootID失败: %w", err), state.Close())
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	r := &Runtime{options: cloneOptions(options), bootID: bootID, nodeState: state, claimBudget: partition.NewClaimBudget(), routes: newRouteRegistry(), ctx: runCtx, cancel: cancel, done: make(chan struct{}), coordDone: make(chan struct{}), unreachableDone: make(chan struct{}), openSlots: make(chan struct{}, 4), dataReadSlots: make(chan struct{}, int(maxNodeDataReads)), metaCapabilitySlots: make(chan struct{}, 2), dataServiceSlots: make(chan struct{}, 1), groups: make(map[logcodec.Scope]*managedGroup), unreachable: make(chan unreachableReport, 256)}
+	r := &Runtime{options: cloneOptions(options), bootID: bootID, nodeState: state, claimBudget: partition.NewClaimBudget(), routes: newRouteRegistry(), ctx: runCtx, cancel: cancel, done: make(chan struct{}), coordDone: make(chan struct{}), unreachableDone: make(chan struct{}), openSlots: make(chan struct{}, 4), dataReadSlots: make(chan struct{}, int(maxNodeDataReads)), metaCapabilitySlots: make(chan struct{}, 2), dataServiceSlots: make(chan struct{}, 1), groups: make(map[logcodec.Scope]*managedGroup), unreachable: make(chan unreachableReport, 256), snapshotLastTick: make(map[logcodec.Scope]snapshotTickState)}
 	closeDataState := func() error {
 		if r.nodeState != nil {
 			err := r.nodeState.Close()
@@ -209,6 +214,7 @@ func Open(ctx context.Context, options Options) (*Runtime, error) {
 		return nil, errors.Join(err, closeDataState())
 	}
 	go r.background()
+	go r.snapshotMaintenance()
 	if err := r.startNetworkAndMeta(ctx); err != nil {
 		r.externalCancel()
 		cancel()
@@ -330,7 +336,7 @@ func (r *Runtime) startNetworkAndMeta(ctx context.Context) error {
 		return nil
 	}
 	catalog := r.options.initialCatalog()
-	metaRunner, err := metaraft.Open(metaraft.Options{DataDir: filepath.Join(r.options.DataDir, "meta"), Identity: r.options.MetaIdentity(), Transport: r.transport.Meta(), ManagementAuthority: r.managementAuthority, BootstrapDigest: r.options.metaBootstrapDigest(), InitialCatalog: catalog})
+	metaRunner, err := metaraft.Open(metaraft.Options{DataDir: filepath.Join(r.options.DataDir, "meta"), Identity: r.options.MetaIdentity(), Transport: r.transport.Meta(), ManagementAuthority: r.managementAuthority, BootstrapDigest: r.options.metaBootstrapDigest(), InitialCatalog: catalog, ElectionTick: r.options.RaftElectionTick})
 	if err != nil {
 		serverErr := r.server.Close(context.Background())
 		transportErr := r.transport.Close(context.Background())

@@ -1003,7 +1003,7 @@ func TestPublicProcessThreeNodeSDKRecovery(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	taskBaseline := waitPublicProcessBatchCompleted(t, ctx, observer.Admin(), published, messages, nil)
+	taskBaseline := waitPublicProcessBatchCompleted(t, ctx, observer.Admin(), published, messages, nil, "重启前")
 	stopConsumer()
 	if runErr := <-runDone; !errors.Is(runErr, context.Canceled) {
 		t.Fatalf("Consumer.Run 停止结果不符合调用方取消语义: %v", runErr)
@@ -1034,7 +1034,9 @@ func TestPublicProcessThreeNodeSDKRecovery(t *testing.T) {
 			t.Fatalf("Node %s 重启后复用了旧 BootID", starts[i].Base.NodeUID)
 		}
 	}
-	waitPublicProcessBatchCompleted(t, ctx, observer.Admin(), published, messages, taskBaseline)
+	postRestartCtx, cancelPostRestart := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelPostRestart()
+	waitPublicProcessBatchCompleted(t, postRestartCtx, observer.Admin(), published, messages, taskBaseline, "三节点重启后持久状态核对")
 }
 
 func recordPublicProcessHandlerEvent(events chan<- publicProcessHandlerEvent, kind string, delivery *client.Delivery, ctxErr error, started time.Time) {
@@ -1178,20 +1180,25 @@ func logPublicProcessObservationEvents(t *testing.T, processes []*publicProcess,
 	}
 }
 
-func waitPublicProcessBatchCompleted(t *testing.T, ctx context.Context, admin *client.Admin, published []client.PublishItemResult, messages []client.Message, baseline []client.TaskView) []client.TaskView {
+func waitPublicProcessBatchCompleted(t *testing.T, ctx context.Context, admin *client.Admin, published []client.PublishItemResult, messages []client.Message, baseline []client.TaskView, phase string) []client.TaskView {
 	t.Helper()
 	for {
 		complete := true
 		var pending int
-		var lastErr error
-		var lastTask *client.TaskView
+		var representativeFailure string
 		snapshots := make([]client.TaskView, len(published))
 		for i, item := range published {
 			query, err := admin.GetTask(ctx, item.Result.Target, client.ConsistencyLinearizable, item.Result.Entry)
 			if err != nil || query.Task == nil || query.Task.State != apiv1.TaskState_TASK_STATE_COMPLETED {
 				complete = false
 				pending++
-				lastErr, lastTask = err, query.Task
+				if representativeFailure == "" {
+					state := "<missing>"
+					if query.Task != nil {
+						state = query.Task.State.String()
+					}
+					representativeFailure = fmt.Sprintf("input=%d state=%s entry=%+v err=%v", i, state, item.Result.Entry, err)
+				}
 				continue
 			}
 			wantDeliveryCount := uint32(1)
@@ -1219,7 +1226,7 @@ func waitPublicProcessBatchCompleted(t *testing.T, ctx context.Context, admin *c
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("33 个消息任务未全部持久化为 COMPLETED，pending=%d lastTask=%+v err=%v", pending, lastTask, lastErr)
+			t.Fatalf("阶段 %q：33 个消息任务未全部持久化为 COMPLETED，ctxErr=%v checked=%d remaining=%d representativeFailure={%s}", phase, ctx.Err(), len(published)-pending, pending, representativeFailure)
 		case <-time.After(150 * time.Millisecond):
 		}
 	}

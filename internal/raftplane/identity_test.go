@@ -19,6 +19,73 @@ import (
 	"time"
 )
 
+func TestFixedPeerAvoidsRepeatingCertificateVerificationWork(t *testing.T) {
+	pki := newTestPKI(t)
+	usages := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}
+	cert := pki.issue(t, "cluster", "peer", "127.0.0.1", time.Now().Add(time.Hour), usages)
+	peer := Peer{NodeUID: "peer", Endpoint: "127.0.0.1:9000", SAN: "127.0.0.1", Fingerprint: sha256.Sum256(cert.der)}
+	identity := cloneIdentity(Identity{ClusterUID: "cluster", CA: pki.ca, Peers: []Peer{peer}})
+	state := tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{cert.cert, pki.intermediate},
+		VerifiedChains:   [][]*x509.Certificate{{cert.cert, pki.intermediate, pki.root}},
+	}
+	allocs := testing.AllocsPerRun(25, func() {
+		if node, err := identity.authenticatedNode(state); err != nil || node != peer.NodeUID {
+			t.Fatalf("固定peer认证失败：node=%q err=%v", node, err)
+		}
+	})
+	if allocs > 16 {
+		t.Fatalf("已验证链重复认证每次分配 %.1f 次，预算为 16 次", allocs)
+	}
+	identity.Peers[0].Fingerprint[0]++
+	if _, err := identity.authenticatedNode(state); err == nil {
+		t.Fatal("命中证书链缓存后仍须检查当前指纹")
+	}
+}
+
+func TestCachedPeerChainStillChecksChainIdentityAndValidity(t *testing.T) {
+	pki := newTestPKI(t)
+	now := time.Now()
+	intermediateTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(20), Subject: pki.intermediate.Subject,
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, intermediateTemplate, pki.root, &pki.intermediateKey.PublicKey, pki.rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pki.intermediate, err = x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const san = "127.0.0.1"
+	usages := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}
+	leaf := pki.issue(t, "cluster", "peer", san, now.Add(30*time.Minute), usages)
+	chain := []*x509.Certificate{leaf.cert, pki.intermediate}
+	id := cloneIdentity(Identity{CA: pki.ca})
+	if err := id.peerChainCache.verify(chain, san, now); err != nil {
+		t.Fatalf("验证合法证书链: %v", err)
+	}
+	if err := id.peerChainCache.verify(chain, san, pki.intermediate.NotAfter.Add(time.Second)); err == nil {
+		t.Fatal("中间证书到期后接受了已缓存的证书链")
+	}
+	if err := id.peerChainCache.verify(chain, san, pki.intermediate.NotBefore.Add(-time.Second)); err == nil {
+		t.Fatal("时钟回拨到证书生效前仍接受了已缓存的证书链")
+	}
+	if err := id.peerChainCache.verify(chain, "127.0.0.2", now); err == nil {
+		t.Fatal("不同SAN复用了缓存")
+	}
+	if err := id.peerChainCache.verify(chain[:1], san, now); err == nil {
+		t.Fatal("不同的证书链复用了缓存")
+	}
+	id.CA = newTestPKI(t).ca
+	reloaded := cloneIdentity(id)
+	if err := reloaded.peerChainCache.verify(chain, san, now); err == nil {
+		t.Fatal("不同CA复用了旧身份的缓存")
+	}
+}
+
 func TestBootstrapDynamicAuthenticationKeepsCertificateAndStaticBoundaries(t *testing.T) {
 	pki := newTestPKI(t)
 	usages := []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}

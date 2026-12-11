@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/dong123444/RivetMQ/internal/dataquery"
+	"github.com/dong123444/RivetMQ/internal/queue"
 )
 
 const (
@@ -14,8 +15,24 @@ const (
 )
 
 type observedTaskCounts struct {
-	counts     dataquery.PartitionCounts
-	observedAt time.Time
+	counts        dataquery.PartitionCounts
+	countsUnknown bool
+	observedAt    time.Time
+	readyHead     queue.Position
+	readyKnown    bool
+	firstSeen     time.Time
+	runID         [16]byte
+	term          uint64
+}
+
+// 相同副本任期内连续观察到同一个队首时，保留首次观测。年龄是待领时间下限。
+func (sample observedTaskCounts) withPrevious(previous observedTaskCounts) observedTaskCounts {
+	if sample.readyKnown && sample.readyHead != (queue.Position{}) && previous.readyKnown &&
+		sample.readyHead == previous.readyHead && sample.runID == previous.runID && sample.term == previous.term &&
+		publicObservationFresh(sample.observedAt, previous.observedAt, publicTaskCountsTTL) {
+		sample.firstSeen = previous.firstSeen
+	}
+	return sample
 }
 
 // sampleTaskCounts在唯一后台采集worker中串行执行固定的、最终一致的六态查询。
@@ -40,11 +57,14 @@ func (o *publicObserver) sampleTaskCounts(r *Runtime, parent context.Context, gr
 		proof, readErr := group.runner.ReadData(ctx, query)
 		cancel()
 		release()
-		if readErr != nil || proof.Scope != group.plan.scope || proof.Consistency != dataquery.ConsistencyEventual || proof.Value.Outcome != dataquery.OutcomeOK {
+		if readErr != nil || proof.Scope != group.plan.scope || proof.Consistency != dataquery.ConsistencyEventual ||
+			(proof.Value.Outcome != dataquery.OutcomeOK && !proof.Value.ReadyHeadKnown) {
 			continue
 		}
 		counts[observationScope{queueUID: string(group.plan.scope.QueueUID), partitionUID: string(group.plan.scope.PartitionUID)}] = observedTaskCounts{
-			counts: proof.Value.PartitionCounts, observedAt: observedAt,
+			counts: proof.Value.PartitionCounts, countsUnknown: proof.Value.Outcome != dataquery.OutcomeOK, observedAt: observedAt,
+			readyHead: proof.Value.ReadyHead, readyKnown: proof.Value.ReadyHeadKnown,
+			firstSeen: observedAt, runID: proof.RunID, term: proof.ObservedTerm,
 		}
 	}
 	return counts

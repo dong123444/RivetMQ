@@ -3,16 +3,21 @@ package client
 import (
 	"context"
 	"errors"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	apiv1 "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+var errClaimLimited = errors.New("client: broker 领取容量不足")
 
 // Handler 处理一条 Delivery；返回 nil 表示 ACK，错误默认表示可重试 NACK。
 type Handler func(context.Context, *Delivery) error
@@ -26,6 +31,7 @@ type Consumer struct {
 	done       chan struct{}
 	changed    chan struct{}
 	executions int
+	claimStart atomic.Uint64
 	active     map[*Delivery]struct{}
 	handlerWG  sync.WaitGroup
 }
@@ -55,16 +61,16 @@ func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) err
 		return err
 	}
 	var workers sync.WaitGroup
-	for i := 0; i < c.client.config.ClaimSlots; i++ {
+	for range c.client.config.ClaimSlots {
 		if !c.client.acquireClaimSlot(runCtx) {
 			break
 		}
 		workers.Add(1)
-		go func(worker int) {
+		go func() {
 			defer workers.Done()
 			defer c.client.releaseClaimSlot()
-			c.claimWorker(runCtx, queue, worker, handler)
-		}(i)
+			c.claimWorker(runCtx, queue, handler)
+		}()
 	}
 	go func() {
 		workers.Wait()
@@ -92,8 +98,8 @@ func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) err
 	return nil
 }
 
-func (c *Consumer) claimWorker(ctx context.Context, ref QueueRef, worker int, handler Handler) {
-	rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(worker+1)))
+func (c *Consumer) claimWorker(ctx context.Context, ref QueueRef, handler Handler) {
+	var limitBackoff time.Duration
 	for ctx.Err() == nil {
 		if !c.acquireExecutionContext(ctx) {
 			return
@@ -120,13 +126,19 @@ func (c *Consumer) claimWorker(ctx context.Context, ref QueueRef, worker int, ha
 			}
 			continue
 		}
-		start := rng.Intn(len(ready))
+		// 各领取工作槽共享扫描起点，使相邻扫描先访问不同分区。
+		start := int((c.claimStart.Add(1) - 1) % uint64(len(ready)))
 		handedOff := false
 		refreshForNextClaim := false
+		limited := false
 		for offset := 0; offset < len(ready) && ctx.Err() == nil; offset++ {
 			route := ready[(start+offset)%len(ready)]
-			delivery, empty, err := c.claimOne(ctx, q, route)
+			delivery, empty, err := c.claimOne(ctx, q, route, len(ready))
 			if err != nil {
+				if errors.Is(err, errClaimLimited) {
+					limited = true
+					break
+				}
 				if errors.Is(err, ErrNotLeader) || isClaimOutcomeUnknown(err) {
 					refreshForNextClaim = true
 					break
@@ -146,6 +158,17 @@ func (c *Consumer) claimWorker(ctx context.Context, ref QueueRef, worker int, ha
 			handedOff = true
 			break
 		}
+		if limited {
+			c.releaseExecution()
+			// 容量拒绝不触发拓扑刷新。让后续独立领取分散退避，当前领取仍保持 UNKNOWN。
+			limitBackoff = min(max(100*time.Millisecond, 2*limitBackoff), time.Second)
+			delay := limitBackoff/2 + rand.N(limitBackoff/2+1)
+			if !sleepContext(ctx, delay) {
+				return
+			}
+			continue
+		}
+		limitBackoff = 0
 		if refreshForNextClaim {
 			c.releaseExecution()
 			// 这里只更新下一次独立 Claim 的路由；本次 UNKNOWN Claim 不重放，
@@ -168,22 +191,20 @@ func isClaimOutcomeUnknown(err error) bool {
 	return errors.As(err, &outcomeErr) && outcomeErr.Outcome == OutcomeUnknown
 }
 
-func (c *Consumer) claimOne(ctx context.Context, q QueueDescription, route PartitionRoute) (*Delivery, bool, error) {
+func (c *Consumer) claimOne(ctx context.Context, q QueueDescription, route PartitionRoute, readyCount int) (*Delivery, bool, error) {
 	target := QueueTarget{ClusterUID: q.ClusterUID, QueueUID: q.QueueUID, PartitionUID: route.PartitionUID, PlacementEpoch: route.PlacementEpoch}
-	wait := c.client.config.RPCTimeout / 2
-	if wait > 30*time.Second {
-		wait = 30 * time.Second
-	}
+	// 每个 worker 一轮顺序扫描多个分区，空分区共享一轮长轮询等待预算。
+	wait := min(c.client.config.RPCTimeout/2, 30*time.Second) / time.Duration(readyCount)
 	waitMs := uint32(wait / time.Millisecond)
-	if waitMs > 30000 {
-		waitMs = 30000
-	}
 	request := &apiv1.ClaimRequest{Target: targetProto(target), MaxMessages: 1, WaitTimeoutMs: waitMs, MaxResponseBytes: 4 << 20}
 	sentAt := time.Now()
 	response, started, err := c.client.callClaim(ctx, route.LeaderEndpoint, request)
 	if err != nil || !started || response == nil {
 		if !started {
 			return nil, false, &OutcomeError{Outcome: OutcomeNotSent}
+		}
+		if status.Code(err) == codes.ResourceExhausted {
+			return nil, false, errors.Join(&OutcomeError{Outcome: OutcomeUnknown}, errClaimLimited)
 		}
 		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
 	}

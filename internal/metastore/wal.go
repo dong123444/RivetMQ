@@ -155,7 +155,7 @@ func OpenWAL(directory *Directory, hook Hook) (RaftLogStore, RecoveredLog, error
 	return store, recovered, nil
 }
 
-// Persist 对每个非空Ready执行Save和显式Sync。
+// Persist 对每个非空Ready确认耐久写入后才推进Meta位点。
 func (s *walStore) Persist(state raftpb.HardState, entries []raftpb.Entry) error {
 	if s == nil || s.closed || s.failed != nil || s.writer == nil {
 		return &Fault{Code: FaultStopped, Cause: s.failureCause()}
@@ -176,8 +176,11 @@ func (s *walStore) Persist(state raftpb.HardState, entries []raftpb.Entry) error
 			return s.fail(err)
 		}
 	}
-	if err := s.writer.Sync(); err != nil {
-		return s.fail(err)
+	// etcd v3.6.15 在保存新条目时已经同步；其它 writer 和 HardState-only 保留显式同步。
+	if _, native := s.writer.(*wal.WAL); !native || len(entries) == 0 {
+		if err := s.writer.Sync(); err != nil {
+			return s.fail(err)
+		}
 	}
 	if s.hook != nil {
 		if err := s.hook(AfterWALSync); err != nil {

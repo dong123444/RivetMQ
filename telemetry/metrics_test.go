@@ -42,6 +42,63 @@ func TestMetricLabelSchemaAndCardinalityCap(t *testing.T) {
 	}
 }
 
+func TestClaimRequestCounterOnlyExportsFixedResults(t *testing.T) {
+	r, err := New(validOptions(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+	before := scrape(t, r)
+	r.RecordClaimRequestResult("arbitrary-client-value")
+	if got := scrape(t, r); got != before {
+		t.Fatal("非固定结果改变了导出指标")
+	}
+	r.RecordClaimRequestResult("empty")
+	if got := scrape(t, r); !strings.Contains(got, `node_uid="node-a",result="empty"} 1`+"\n") {
+		t.Fatal("空领取结果未同步计入节点指标")
+	}
+}
+
+func TestExtendedBrokerMetricsExistAtDeploymentBudget(t *testing.T) {
+	options := validOptions(io.Discard)
+	options.SeriesLimit = 2048
+	r, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+	text := scrape(t, r)
+	for _, name := range []string{"rivetmq_claim_request_duration_seconds", "rivetmq_claim_limited_total", "rivetmq_claim_active_bytes_peak", "rivetmq_claim_reject_active_bytes", "rivetmq_meta_topology_read_duration_seconds", "rivetmq_meta_topology_read_retries_total"} {
+		if !strings.Contains(text, "# TYPE "+name+" ") {
+			t.Errorf("部署预算下缺少 %s", name)
+		}
+	}
+	r.RecordClaimRequest("resource_exhausted", 50*time.Millisecond, "waiters")
+	r.RecordClaimRequest("resource_exhausted", 50*time.Millisecond, "candidate_bytes")
+	r.RecordClaimRequest("resource_exhausted", 50*time.Millisecond, "body_bytes")
+	r.RecordMetaTopologyRead(150*time.Millisecond, 2)
+	// 拒绝时刻占用直方图：还原 30s 抓取间隔内被拒时的真实活动字节。
+	r.RecordClaimRejectActive(8 << 20)
+	r.RecordClaimRejectActive(0) // 0 占用不得计入，避免噪声。
+	if err := r.UpdateSnapshot(Snapshot{Node: NodeSnapshot{ClaimPeakBytes: 4096}}); err != nil {
+		t.Fatal(err)
+	}
+	got := scrape(t, r)
+	for _, sample := range []string{
+		`node_uid="node-a",result="resource_exhausted"} 3`,
+		`node_uid="node-a",reason="waiters"} 1`,
+		`node_uid="node-a",reason="candidate_bytes"} 1`,
+		`node_uid="node-a",reason="body_bytes"} 1`,
+		`rivetmq_claim_active_bytes_peak{cluster_uid="cluster-a",component="broker",environment="test",node_uid="node-a"} 4096`,
+		`rivetmq_claim_reject_active_bytes_count{cluster_uid="cluster-a",component="broker",environment="test",node_uid="node-a"} 1`,
+		`rivetmq_meta_topology_read_retries_total{cluster_uid="cluster-a",component="broker",environment="test",node_uid="node-a"} 2`,
+	} {
+		if !strings.Contains(got, sample+"\n") {
+			t.Errorf("缺少观测样本 %q", sample)
+		}
+	}
+}
+
 func TestSnapshotUnknownAndValues(t *testing.T) {
 	r, err := New(validOptions(io.Discard))
 	if err != nil {

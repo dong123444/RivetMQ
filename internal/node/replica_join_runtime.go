@@ -125,7 +125,7 @@ func (r *Runtime) openReplicaJoin(ctx context.Context, action meta.ActionID) (*m
 		return nil, auth.ErrAuthorityUnavailable
 	}
 	creation := newCreationGate(plan.scope, r.options.MetaGroupUID, r.options.NodeUID, plan.identity.ReplicaID, r.bootID, time.Now)
-	owner, err := openPartition(partition.Options{DataDir: directory, Identity: plan.identity, Transport: r.transport.Data(), SnapshotTransport: r.transport.Snapshots(), PeerBindings: plan.bindings, JoinGate: joinGate, AuthGate: dataGate, PlacementEpoch: plan.joinContract.SourceTarget.PlacementEpoch, DataTarget: plan.joinContract.SourceTarget, ClaimBudget: r.claimBudget, AdmissionLimits: r.admissionLimits, PublishBudget: r.publishBudget, SnapshotBudget: r.snapshotBudget, EventSink: r.publicPartitionEventSink(), OperationObserver: r.publicOperationObserver()})
+	owner, err := openPartition(partition.Options{DataDir: directory, Identity: plan.identity, Transport: r.transport.Data(), SnapshotTransport: r.transport.Snapshots(), PeerBindings: plan.bindings, JoinGate: joinGate, AuthGate: dataGate, PlacementEpoch: plan.joinContract.SourceTarget.PlacementEpoch, DataTarget: plan.joinContract.SourceTarget, ClaimBudget: r.claimBudget, AdmissionLimits: r.admissionLimits, PublishBudget: r.publishBudget, SnapshotBudget: r.snapshotBudget, EventSink: r.publicPartitionEventSink(), OperationObserver: r.publicOperationObserver(), ElectionTick: r.options.RaftElectionTick})
 	if err != nil {
 		joinGate.stop()
 		return nil, err

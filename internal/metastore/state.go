@@ -511,6 +511,15 @@ func (s *StateStore) Query(query Query) (StateMeta, ReadValue, error) {
 					value.Node = &copy
 				}
 			}
+		case QueryQueueDataRoute:
+			route, found, err := readQueueDataRoute(view, query.QueueUID)
+			if err != nil {
+				return stateFault(FaultCorrupt, err)
+			}
+			value.Found = found
+			if found {
+				value.Topology = &route
+			}
 		case QueryPartitionCatalog:
 			partitions, err := readPartitionPage(tx, "", query.Cursor, query.Limit, true)
 			if err != nil {

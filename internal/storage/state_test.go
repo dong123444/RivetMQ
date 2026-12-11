@@ -62,6 +62,18 @@ func assertCommittedViewMatchesNative(t *testing.T, s *StateStore) {
 	if !reflect.DeepEqual(m, native) || c != counts {
 		t.Fatal("提交事实与原生重计不一致", m, native, c, counts)
 	}
+	q := dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: dataquery.ConsistencyLinearizable}
+	meta, queueState, status, err := s.ReadCommittedPartitionStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMeta, wantQueue, wantStatus, err := s.QueryData(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(meta, wantMeta) || queueState != wantQueue || !reflect.DeepEqual(status, wantStatus) {
+		t.Fatalf("提交状态与同位点事务不一致: index=%d/%d queue=%+v/%+v status=%+v/%+v", meta.AppliedIndex, wantMeta.AppliedIndex, queueState, wantQueue, status, wantStatus)
+	}
 }
 
 func TestCommittedViewRollbackAndUnknown(t *testing.T) {
@@ -485,7 +497,7 @@ func TestStateMissingInitializedMetadataIsCorrupt(t *testing.T) {
 	}
 }
 
-func stateFixture(t *testing.T) (*StateStore, *BodyStore) {
+func stateFixture(t testing.TB) (*StateStore, *BodyStore) {
 	t.Helper()
 	root := t.TempDir()
 	id := validIdentity()
@@ -900,6 +912,10 @@ func TestStateRedriveDiscardAndIndependentPruneStreams(t *testing.T) {
 		q.OwnerState, q.Fence.Mode = queue.OwnerArchived, queue.ModeDeleted
 		return statePut(tx, BucketMeta, metaKeyQueue, q)
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// 夹具直接写入数据库，按恢复路径重建提交视图后再继续应用。
+	if err := s.RebuildCommittedView(); err != nil {
 		t.Fatal(err)
 	}
 	prune.Kind = queue.CmdPruneAdminActions

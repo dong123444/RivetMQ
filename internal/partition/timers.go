@@ -68,26 +68,30 @@ func (e *timerEngine) rebuild(term, session uint64, store *storage.StateStore) e
 	}
 	active := make(map[queue.EntryID]activeTimer)
 	cooldownWaits := make([]queue.WaitRequirement, 0)
-	var visitErr error
-	visitErr = store.VisitTasks(func(task queue.TaskRecord, _ storage.BodyRef) error {
-		switch task.State {
-		case queue.StateLeased:
-			active[task.ID] = activeTimer{kind: queue.TimerStartLease, id: task.ID, generation: task.Generation, token: task.ActiveTokenHash, revision: task.LeaseRevision, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.LeaseDuration}
-		case queue.StateRetryPending:
-			active[task.ID] = activeTimer{kind: queue.TimerStartRetry, id: task.ID, generation: task.Generation, retryGeneration: task.RetryGeneration, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.RetryDelay}
-		case queue.StateDLQ:
-			if !task.RedriveEligible && len(cooldownWaits) < maxTimerEntries {
-				key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: task.ID, Generation: task.Generation, OriginPosition: task.DLQPosition}
-				cooldownWaits = append(cooldownWaits, queue.WaitRequirement{Key: key, Duration: task.Policy.RedriveCooldown})
+	_, counts, err := store.CommittedView()
+	if err != nil {
+		return err
+	}
+	if counts.Leased != 0 || counts.RetryPending != 0 || counts.DLQ != 0 {
+		if err := store.VisitTasks(func(task queue.TaskRecord, _ storage.BodyRef) error {
+			switch task.State {
+			case queue.StateLeased:
+				active[task.ID] = activeTimer{kind: queue.TimerStartLease, id: task.ID, generation: task.Generation, token: task.ActiveTokenHash, revision: task.LeaseRevision, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.LeaseDuration}
+			case queue.StateRetryPending:
+				active[task.ID] = activeTimer{kind: queue.TimerStartRetry, id: task.ID, generation: task.Generation, retryGeneration: task.RetryGeneration, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.RetryDelay}
+			case queue.StateDLQ:
+				if !task.RedriveEligible && len(cooldownWaits) < maxTimerEntries {
+					key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: task.ID, Generation: task.Generation, OriginPosition: task.DLQPosition}
+					cooldownWaits = append(cooldownWaits, queue.WaitRequirement{Key: key, Duration: task.Policy.RedriveCooldown})
+				}
 			}
+			if len(active) > maxTimerEntries {
+				return errTimerCapacity
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		if len(active) > maxTimerEntries {
-			return errTimerCapacity
-		}
-		return nil
-	})
-	if visitErr != nil {
-		return visitErr
 	}
 	cooldowns := boundedCooldownWindow(cooldownWaits)
 	for _, timer := range active {
@@ -432,7 +436,7 @@ func retryCap(policy queue.TaskPolicySnapshot, deliveryCount uint32) (time.Durat
 }
 
 func (e *timerEngine) dueCooldowns(now time.Duration) ([]queue.Command, error) {
-	meta, _, err := e.store.CommittedView()
+	meta, counts, err := e.store.CommittedView()
 	if err != nil {
 		e.cooldownScanKnown = false
 		return nil, err
@@ -440,16 +444,18 @@ func (e *timerEngine) dueCooldowns(now time.Duration) ([]queue.Command, error) {
 	refreshed := !e.cooldownScanKnown || e.cooldownScanStore != e.store || e.cooldownScanIndex != meta.AppliedIndex
 	if refreshed {
 		e.cooldownScanKnown = false
-		allWaits := make([]queue.WaitRequirement, 0)
-		if err := e.store.VisitTasks(func(task queue.TaskRecord, _ storage.BodyRef) error {
-			// VisitTasks按大端位置键递增；只保留最老的4096条作为确定窗口。
-			if task.State == queue.StateDLQ && !task.RedriveEligible && len(allWaits) < maxTimerEntries {
-				key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: task.ID, Generation: task.Generation, OriginPosition: task.DLQPosition}
-				allWaits = append(allWaits, queue.WaitRequirement{Key: key, Duration: task.Policy.RedriveCooldown})
+		var allWaits []queue.WaitRequirement
+		if counts.DLQ != 0 {
+			if err := e.store.VisitTasks(func(task queue.TaskRecord, _ storage.BodyRef) error {
+				// VisitTasks按大端位置键递增；只保留最老的4096条作为确定窗口。
+				if task.State == queue.StateDLQ && !task.RedriveEligible && len(allWaits) < maxTimerEntries {
+					key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: task.ID, Generation: task.Generation, OriginPosition: task.DLQPosition}
+					allWaits = append(allWaits, queue.WaitRequirement{Key: key, Duration: task.Policy.RedriveCooldown})
+				}
+				return nil
+			}); err != nil {
+				return nil, err
 			}
-			return nil
-		}); err != nil {
-			return nil, err
 		}
 		current, _, err := e.store.CommittedView()
 		if err != nil {
@@ -550,6 +556,10 @@ func (e *timerEngine) dueRetention(now time.Duration) ([]queue.Command, error) {
 	}
 	snapshot := e.retentionSnapshot
 	if snapshot == nil || snapshot.store != store || snapshot.applied != meta.AppliedIndex {
+		previous := snapshot
+		if previous != nil && (previous.store != store || previous.applied > meta.AppliedIndex) {
+			previous = nil
+		}
 		e.retentionSnapshot = nil
 		snapshot = &retentionTimerSnapshot{store: store, applied: meta.AppliedIndex, windows: make(map[queue.RetentionKind][]queue.RetentionCandidate, 3)}
 		if err := store.Read(func(view queue.ReadView) error {
@@ -565,7 +575,7 @@ func (e *timerEngine) dueRetention(now time.Duration) ([]queue.Command, error) {
 		}
 		for _, kind := range []queue.RetentionKind{queue.RetentionTerminal, queue.RetentionAudit, queue.RetentionAction} {
 			stream := retentionTimerStream(snapshot.state, kind)
-			candidates, err := store.RetentionWindow(kind, stream.PrunedThrough, maxTimerEntries)
+			candidates, err := refreshRetentionWindow(store, kind, stream, previous)
 			if err != nil {
 				return nil, err
 			}
@@ -611,6 +621,32 @@ func (e *timerEngine) dueRetention(now time.Duration) ([]queue.Command, error) {
 	}
 	e.retentionSnapshot = snapshot
 	return commands, nil
+}
+
+func refreshRetentionWindow(store *storage.StateStore, kind queue.RetentionKind, stream queue.StreamState, previous *retentionTimerSnapshot) ([]queue.RetentionCandidate, error) {
+	after := stream.PrunedThrough
+	var prefix []queue.RetentionCandidate
+	if previous != nil {
+		old := retentionTimerStream(previous.state, kind)
+		if old.PrunedThrough <= stream.PrunedThrough && old.LastSequence <= stream.LastSequence {
+			// 已验证的回执在同一存储中只会追加或清理前缀。
+			cached := previous.windows[kind]
+			first := sort.Search(len(cached), func(i int) bool { return cached[i].Sequence > after })
+			prefix = cached[first:]
+			if len(prefix) != 0 {
+				after = prefix[len(prefix)-1].Sequence
+			}
+		}
+	}
+	remaining := maxTimerEntries - len(prefix)
+	if remaining == 0 {
+		return prefix, nil
+	}
+	tail, err := store.RetentionWindow(kind, after, uint32(remaining))
+	if err != nil {
+		return nil, err
+	}
+	return append(prefix, tail...), nil
 }
 
 func retentionTimerStream(state queue.RetentionState, kind queue.RetentionKind) queue.StreamState {

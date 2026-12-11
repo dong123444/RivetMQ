@@ -133,7 +133,7 @@ func TestRetentionIdleTickReusesWindows(t *testing.T) {
 	}
 }
 
-func TestCooldownIdleTickReusesScannedWindow(t *testing.T) {
+func TestCooldownOwnerSkipsEmptyWindowAfterCommit(t *testing.T) {
 	id := runnerIdentity([]uint64{1}, 1)
 	root := t.TempDir()
 	writeCapabilityWAL(t, root, id, true, false, false)
@@ -157,6 +157,9 @@ func TestCooldownIdleTickReusesScannedWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	warm := scans.Load()
+	if warm != 0 {
+		t.Fatal("空死信窗口不应扫描任务表", warm)
+	}
 	applied := r.Status().Applied
 	for i := 0; i < 3; i++ {
 		if err := r.Tick(ctx); err != nil {
@@ -166,15 +169,15 @@ func TestCooldownIdleTickReusesScannedWindow(t *testing.T) {
 	if r.Status().Applied != applied || scans.Load() != warm {
 		t.Fatal("同水位Tick重复全表扫描", warm, scans.Load(), applied, r.Status().Applied)
 	}
-	// 受信owner提交真实空日志，计数不变也必须使窗口扫描水位失配。
+	// 真实提交推进水位，但已提交计数仍证明没有冷却候选。
 	if err := r.Read(ctx, func(queue.ReadView) error { return r.node.Propose(nil) }); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if scans.Load() != warm+1 {
-		t.Fatal("提交后未重新刷新窗口", scans.Load(), warm)
+	if r.Status().Applied <= applied || scans.Load() != warm {
+		t.Fatal("提交后空死信窗口错误地扫描了任务表", scans.Load(), warm, applied, r.Status().Applied)
 	}
 }
 

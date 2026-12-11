@@ -2,6 +2,7 @@ package metaraft
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/dong123444/RivetMQ/internal/metastore"
@@ -66,11 +67,12 @@ type Status struct {
 }
 
 // guardCall 将可能阻塞的本地 I/O 放在独立调用栈中，由 owner 外的计时器停用服务。
-func (r *Runner) guardCall(code metastore.FaultCode, operation func() error) error {
+func (r *Runner) guardCall(code metastore.FaultCode, operationName string, operation func() error) error {
 	if fault := r.guardFault.Load(); fault != nil {
 		return fault
 	}
 	done := make(chan error, 1)
+	started := time.Now()
 	r.ioWG.Add(1)
 	go func() { defer r.ioWG.Done(); done <- operation() }()
 	timer := time.NewTimer(r.options.Limits.OperationTimeout)
@@ -82,7 +84,12 @@ func (r *Runner) guardCall(code metastore.FaultCode, operation func() error) err
 		}
 		return err
 	case <-timer.C:
-		fault := &metastore.Fault{Code: code, LastTrustedIndex: r.appliedIndex, Cause: errors.New("MetaRaft本地操作超过进度预算")}
+		fault := &metastore.Fault{
+			Code:             code,
+			LastTrustedIndex: r.appliedIndex,
+			Cause: fmt.Errorf("MetaRaft 本地操作超过进度预算: operation=%s elapsed=%s limit=%s",
+				operationName, time.Since(started).Round(time.Millisecond), r.options.Limits.OperationTimeout),
+		}
 		if r.guardFault.CompareAndSwap(nil, fault) {
 			r.wireEpoch.Add(1)
 			r.statusMu.Lock()

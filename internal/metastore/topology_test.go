@@ -9,25 +9,39 @@ import (
 	"github.com/dong123444/RivetMQ/internal/queue"
 )
 
-func TestQueueTopologyAndNodeAssignmentsUseStablePaginationAndCopies(t *testing.T) {
+func openQueueTopologyTestStore(t testing.TB, parts []queue.PartitionUID) (*StateStore, meta.QueueDefinition) {
+	t.Helper()
 	store, err := OpenFreshState(filepath.Join(t.TempDir(), "state.db"), testMetaIdentity(1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if _, err := store.ApplyCommand(1, 1, stateTestGenesis()); err != nil {
 		t.Fatal(err)
 	}
 	stateTestPrepareNodes(t, store, 2)
-	definition := meta.QueueDefinition{UID: "queue-pages", Name: "pages", Revision: 1, Policy: queue.DefaultTaskPolicy(1), RF: 3, LifecycleEpoch: 1, Mode: queue.ModeCreating, Partitions: []queue.PartitionUID{"partition-a", "partition-b"}}
-	partitions := []meta.PartitionDefinition{
-		{UID: "partition-a", QueueUID: definition.UID, OwnerGroupUID: "owner-a", PlacementEpoch: 1, State: meta.PartitionCreating, Replicas: []meta.ReplicaPlacement{{NodeUID: "node-a", ReplicaID: 11}, {NodeUID: "node-b", ReplicaID: 12}, {NodeUID: "node-c", ReplicaID: 13}}},
-		{UID: "partition-b", QueueUID: definition.UID, OwnerGroupUID: "owner-b", PlacementEpoch: 1, State: meta.PartitionCreating, Replicas: []meta.ReplicaPlacement{{NodeUID: "node-a", ReplicaID: 21}, {NodeUID: "node-b", ReplicaID: 22}, {NodeUID: "node-c", ReplicaID: 23}}},
+	definition := meta.QueueDefinition{UID: "queue-pages", Name: "pages", Revision: 1, Policy: queue.DefaultTaskPolicy(1), RF: 3, LifecycleEpoch: 1, Mode: queue.ModeCreating, Partitions: parts}
+	partitions := make([]meta.PartitionDefinition, 0, len(parts))
+	for i, uid := range parts {
+		firstReplica := uint64(10*(i+1) + 1)
+		partitions = append(partitions, meta.PartitionDefinition{
+			UID: uid, QueueUID: definition.UID, OwnerGroupUID: "owner-" + queue.OwnerGroupUID(uid), PlacementEpoch: 1, State: meta.PartitionCreating,
+			Replicas: []meta.ReplicaPlacement{{NodeUID: "node-a", ReplicaID: firstReplica}, {NodeUID: "node-b", ReplicaID: firstReplica + 1}, {NodeUID: "node-c", ReplicaID: firstReplica + 2}},
+		})
 	}
 	command := meta.Command{Kind: meta.CmdCreateQueue, ClusterUID: "cluster", MetaGroupUID: "meta", Admin: &meta.AdminContext{ActionID: "create-pages", Principal: "operator", Reason: "topology test"}, CreateQueue: &meta.CreateQueueInput{Definition: definition, Partitions: partitions}}
 	if _, err := store.ApplyCommand(5, 1, command); err != nil {
 		t.Fatal(err)
 	}
+	return store, definition
+}
+
+func TestQueueTopologyAndNodeAssignmentsUseStablePaginationAndCopies(t *testing.T) {
+	store, definition := openQueueTopologyTestStore(t, []queue.PartitionUID{"partition-a", "partition-b"})
 	_, catalog, catalogErr := store.Query(Query{Kind: QueryKind("PARTITION_CATALOG"), Limit: 1})
 	if catalogErr != nil || !catalog.Found || catalog.Assignments == nil || len(catalog.Assignments.Partitions) != 1 || catalog.Assignments.Next == nil {
 		t.Fatal("全局分区目录必须有界并返回续页", catalogErr)
@@ -63,5 +77,59 @@ func TestQueueTopologyAndNodeAssignmentsUseStablePaginationAndCopies(t *testing.
 	}
 	if _, _, err := store.Query(Query{Kind: QueryNodeAssignments, NodeUID: "node-a", Limit: 0}); err == nil {
 		t.Fatal("NodeAssignments limit=0 必须在访问视图前拒绝")
+	}
+}
+
+func BenchmarkQueueTopologyThreePartitions(b *testing.B) {
+	benchmarkQueueTopologyThreePartitions(b, QueryQueueTopology)
+}
+
+func TestQueueDataRouteReturnsOnlyCurrentRoutingFacts(t *testing.T) {
+	store, definition := openQueueTopologyTestStore(t, []queue.PartitionUID{"partition-a", "partition-b", "partition-c"})
+	routeQuery := Query{Kind: QueryQueueDataRoute, QueueUID: definition.UID}
+	routeState, route, err := store.Query(routeQuery)
+	if err != nil || !route.Found || route.Topology == nil {
+		t.Fatalf("读取数据路由失败: found=%v err=%v", route.Found, err)
+	}
+	geometry := route.Topology
+	fullState, full, err := store.Query(Query{Kind: QueryQueueTopology, QueueUID: definition.UID})
+	if err != nil || !full.Found || full.Topology == nil || len(full.Topology.Nodes) != 3 {
+		t.Fatalf("管理拓扑不完整: found=%v err=%v", full.Found, err)
+	}
+	if routeState.AppliedIndex != fullState.AppliedIndex || !reflect.DeepEqual(geometry.Definition, full.Topology.Definition) || !reflect.DeepEqual(geometry.Partitions, full.Topology.Partitions) {
+		t.Fatalf("数据路由未返回相同提交位点的队列和分区: route=%+v", geometry)
+	}
+	if len(geometry.Nodes) != 0 || geometry.Creation != nil || len(geometry.Receipts) != 0 || len(geometry.Cutovers) != 0 || len(geometry.Births) != 0 || route.Node != nil {
+		t.Fatalf("数据路由携带了管理查询字段: route=%+v", geometry)
+	}
+	geometry.Partitions[0].Replicas[0].NodeUID = "mutated"
+	_, fresh, err := store.Query(routeQuery)
+	if err != nil || fresh.Topology == nil || fresh.Topology.Partitions[0].Replicas[0].NodeUID != "node-a" {
+		t.Fatalf("修改响应影响了后续数据路由: found=%v err=%v", fresh.Found, err)
+	}
+	routeQuery.QueueUID = "missing"
+	_, missing, err := store.Query(routeQuery)
+	if err != nil || missing.Found || missing.Topology != nil {
+		t.Fatalf("不存在的队列返回了数据路由: found=%v err=%v", missing.Found, err)
+	}
+}
+
+func BenchmarkQueueDataRouteThreePartitions(b *testing.B) {
+	benchmarkQueueTopologyThreePartitions(b, QueryQueueDataRoute)
+}
+
+func benchmarkQueueTopologyThreePartitions(b *testing.B, kind QueryKind) {
+	b.Helper()
+	store, definition := openQueueTopologyTestStore(b, []queue.PartitionUID{"partition-a", "partition-b", "partition-c"})
+	query := Query{Kind: kind, QueueUID: definition.UID}
+	_, value, err := store.Query(query)
+	if err != nil || value.Topology == nil || len(value.Topology.Partitions) != 3 {
+		b.Fatalf("三分区拓扑的基准数据不完整: %v", err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := store.Query(query); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

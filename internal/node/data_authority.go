@@ -49,7 +49,7 @@ func (r *Runtime) refreshDataAuthority(ctx context.Context, queues []queue.Queue
 		if !found {
 			return metaraft.ErrUnknown
 		}
-		return r.completeDataAuthorityInstall(*pending, result)
+		return r.completeDataAuthorityInstall(*pending, result, nil)
 	}
 	claim := r.serviceClaim.Load()
 	gate := r.dataGate.Load()
@@ -103,13 +103,20 @@ func (r *Runtime) refreshDataAuthority(ctx context.Context, queues []queue.Queue
 	original := command.Clone()
 	r.pendingDataAuthorityInstall = &original
 	result, err := r.proposeTypedControl(ctx, control.Kind, control)
-	if err != nil {
-		return errors.Join(metaraft.ErrUnknown, err)
-	}
-	return r.completeDataAuthorityInstall(command, result)
+	return r.completeDataAuthorityInstall(command, result, err)
 }
 
-func (r *Runtime) completeDataAuthorityInstall(command meta.Command, result meta.Result) error {
+func (r *Runtime) completeDataAuthorityInstall(command meta.Command, result meta.Result, submissionErr error) error {
+	if submissionErr != nil {
+		if !errors.Is(submissionErr, metaraft.ErrUnknown) && (errors.Is(submissionErr, metaraft.ErrNotAdmitted) ||
+			errors.Is(submissionErr, metaraft.ErrNotLeader) || errors.Is(submissionErr, raftplane.ErrControlProposalNotAdmitted) ||
+			errors.Is(submissionErr, raftplane.ErrHandlerCapacity)) {
+			// 只有确认提议未被接纳，下一轮才可以取得新的安装证明。
+			r.pendingDataAuthorityInstall = nil
+			return submissionErr
+		}
+		return errors.Join(metaraft.ErrUnknown, submissionErr)
+	}
 	if err := validateDataServiceResult(command, result); err != nil {
 		return err
 	}

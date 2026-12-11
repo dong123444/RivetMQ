@@ -225,9 +225,6 @@ func (r *Runner) serviceReadStampCurrent(stamp serviceReadStamp) bool {
 // 这是在途扫描/结果额度，不把它宣称为整个Go堆内存分配的精确上限。
 const serviceQueryReadBytes = uint64(2 << 20)
 
-// 对齐既有PartitionStatus扫描缓存上限；与消息链路共用节点活动预算。
-const serviceStatusReadBytes = uint64(64 << 20)
-
 func localPartitionStatusRead(request ownerRequest) bool {
 	return request.query.Kind == dataquery.KindPartitionStatus && request.query.Consistency == dataquery.ConsistencyEventual
 }
@@ -329,22 +326,20 @@ func (r *Runner) startServiceQueryReadTask(pending *pendingDataRead, phase servi
 		return ownerReply{err: ErrNotAdmitted}
 	}
 	buffer := pending.body
-	reserve := phase != serviceReadBodyRelease
-	charge := serviceQueryReadBytes
-	if phase == serviceReadQuery && pending.request.query.Kind == dataquery.KindPartitionStatus {
-		charge = serviceStatusReadBytes
-	}
+	// Claim 的候选查询已退出，重用本次投递仍持有的元数据预算做返回前校验。
+	statusRead := phase == serviceReadQuery && pending.request.query.Kind == dataquery.KindPartitionStatus
+	reserve := !statusRead && phase != serviceReadBodyRelease && phase != serviceReadClaimRelease
 	if reserve {
-		if !r.options.ClaimBudget.acquireBytes(charge) {
+		if !r.options.ClaimBudget.acquireBytes(serviceQueryReadBytes) {
 			r.options.ClaimBudget.releaseReader()
 			return ownerReply{err: ErrNotAdmitted}
 		}
-		buffer = &pendingServiceBodyRead{charge: charge}
+		buffer = &pendingServiceBodyRead{charge: serviceQueryReadBytes}
 	}
 	operation, err := r.directory.AcquireOperation()
 	if err != nil {
 		if reserve {
-			r.options.ClaimBudget.releaseBytes(charge)
+			r.options.ClaimBudget.releaseBytes(serviceQueryReadBytes)
 		}
 		r.options.ClaimBudget.releaseReader()
 		return ownerReply{err: err}
@@ -508,9 +503,16 @@ func (r *Runner) runServiceQueryReadIO(read *serviceReadIO) {
 		}
 		return
 	}
-	query.meta, query.queue, query.value, read.err = query.state.QueryData(read.request.query)
-	if read.err == nil && read.request.query.Kind == dataquery.KindPartitionStatus && query.hook != nil {
-		read.err = query.hook("after_partition_status_query")
+	if read.request.query.Kind == dataquery.KindPartitionStatus {
+		query.meta, query.queue, query.value, read.err = query.state.ReadCommittedPartitionStatus()
+		if errors.Is(read.err, storage.ErrCommittedViewUnavailable) {
+			read.err = ErrNotReady
+		}
+		if read.err == nil && query.hook != nil {
+			read.err = query.hook("after_partition_status_query")
+		}
+	} else {
+		query.meta, query.queue, query.value, read.err = query.state.QueryData(read.request.query)
 	}
 	if read.err == nil && read.request.dataReadAuthorized && read.request.serviceReadExecution != nil && query.hook != nil {
 		// 事务已经退出；阻塞此处不持数据库读事务，也不阻塞owner。

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
@@ -24,6 +25,7 @@ const (
 	hardMaxResponseBytes = 4 << 20
 	hardMaxMetadataBytes = 16 << 10
 	hardMaxRPCTimeout    = 2 * time.Minute
+	connectionIdleTime   = 30 * time.Second
 )
 
 // Config 只容许显式 TLS endpoint 和有限的每调用资源预算。
@@ -61,7 +63,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 	}{c.Endpoint, c.MaxInflight, int64(c.Timeout), c.MaxRequestBytes, c.MaxResponseBytes, c.MaxMetadataBytes})
 }
 
-// Conn 为生成的 unary stub 提供 ClientConnInterface，并为每次调用建立独立连接。
+// Conn 为生成的 unary stub 提供 ClientConnInterface，并复用同一端点的 TLS 连接。
 type Conn struct {
 	config Config
 	target *url.URL
@@ -70,12 +72,27 @@ type Conn struct {
 	baseCtx context.Context
 	cancel  context.CancelFunc
 	gate    chan struct{}
+	dialing chan struct{}
 
 	mu        sync.Mutex
 	closing   bool
 	active    map[net.Conn]struct{}
+	current   *http2.ClientConn
+	expiresAt time.Time
 	inflight  sync.WaitGroup
 	closeDone chan struct{}
+}
+
+// trackedConn 在 HTTP/2 因空闲、EOF 或关闭归还底层连接时同步退出登记。
+type trackedConn struct {
+	net.Conn
+	owner *Conn
+}
+
+func (conn *trackedConn) Close() error {
+	err := conn.Conn.Close()
+	conn.owner.unregisterActive(conn)
+	return err
 }
 
 var _ grpc.ClientConnInterface = (*Conn)(nil)
@@ -110,7 +127,8 @@ func New(config Config) (*Conn, error) {
 	tlsConfig.NextProtos = []string{"h2"}
 	return &Conn{
 		config: config, target: target, tls: tlsConfig, baseCtx: baseCtx, cancel: cancel,
-		gate: make(chan struct{}, config.MaxInflight), active: make(map[net.Conn]struct{}), closeDone: make(chan struct{}),
+		gate: make(chan struct{}, config.MaxInflight), dialing: make(chan struct{}, 1),
+		active: make(map[net.Conn]struct{}), closeDone: make(chan struct{}),
 	}, nil
 }
 
@@ -234,34 +252,99 @@ func (c *Conn) Invoke(ctx context.Context, method string, args any, reply any, _
 		}
 		return fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
-	netConn, err := (&net.Dialer{Timeout: c.config.Timeout}).DialContext(callCtx, "tcp", c.target.Host)
-	if err != nil {
-		return ErrNotSent
+	return c.roundTripOnce(callCtx, method, frame, responseMessage)
+}
+
+func (c *Conn) reserveCurrent() *http2.ClientConn {
+	c.mu.Lock()
+	current, expiresAt := c.current, c.expiresAt
+	c.mu.Unlock()
+	if current == nil {
+		return nil
 	}
+	now := time.Now
+	if c.tls.Time != nil {
+		now = c.tls.Time
+	}
+	if !expiresAt.IsZero() && !now().Before(expiresAt) {
+		current.SetDoNotReuse()
+		return nil
+	}
+	if current.ReserveNewRequest() {
+		return current
+	}
+	return nil
+}
+
+func (c *Conn) reserveConnection(ctx context.Context) (*http2.ClientConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+	if current := c.reserveCurrent(); current != nil {
+		return current, nil
+	}
+	// 同一端点只允许一个拨号在途；其他调用在各自期限内等待可复用连接。
+	select {
+	case c.dialing <- struct{}{}:
+		defer func() { <-c.dialing }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", ErrNotSent, ctx.Err())
+	}
+	if current := c.reserveCurrent(); current != nil {
+		return current, nil
+	}
+	raw, err := (&net.Dialer{Timeout: c.config.Timeout}).DialContext(ctx, "tcp", c.target.Host)
+	if err != nil {
+		return nil, ErrNotSent
+	}
+	netConn := &trackedConn{Conn: raw, owner: c}
 	if !c.registerActive(netConn) {
 		_ = netConn.Close()
-		return ErrClosed
+		return nil, ErrClosed
 	}
-	stopClose := context.AfterFunc(callCtx, func() { _ = netConn.Close() })
+	stopClose := context.AfterFunc(ctx, func() { _ = netConn.Close() })
+	published := false
 	defer func() {
 		stopClose()
-		_ = netConn.Close()
-		c.unregisterActive(netConn)
+		if !published {
+			_ = netConn.Close()
+		}
 	}()
 
 	tlsConn := tls.Client(netConn, c.tls.Clone())
-	if err := tlsConn.HandshakeContext(callCtx); err != nil {
-		return ErrNotSent
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, ErrNotSent
 	}
 	state := tlsConn.ConnectionState()
 	if state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "h2" || !state.NegotiatedProtocolIsMutual {
-		return ErrNotSent
+		return nil, ErrNotSent
 	}
-	if err := callCtx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", ErrNotSent, err)
+	transport := &http2.Transport{
+		DisableCompression:         true,
+		MaxHeaderListSize:          uint32(c.config.MaxMetadataBytes),
+		IdleConnTimeout:            connectionIdleTime,
+		StrictMaxConcurrentStreams: true,
 	}
-
-	return c.roundTripOnce(callCtx, tlsConn, method, frame, responseMessage)
+	clientConn, err := transport.NewClientConn(tlsConn)
+	if err != nil || !stopClose() || ctx.Err() != nil || !clientConn.ReserveNewRequest() {
+		return nil, ErrNotSent
+	}
+	var expiresAt time.Time
+	for _, chain := range state.VerifiedChains {
+		for _, cert := range chain {
+			if expiresAt.IsZero() || cert.NotAfter.Before(expiresAt) {
+				expiresAt = cert.NotAfter
+			}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return nil, ErrClosed
+	}
+	c.current, c.expiresAt = clientConn, expiresAt
+	published = true
+	return clientConn, nil
 }
 
 func (c *Conn) registerActive(conn net.Conn) bool {
@@ -317,16 +400,23 @@ func (c *Conn) CloseContext(ctx context.Context) error {
 	if !c.closing {
 		c.closing = true
 		c.cancel()
+		sockets := make([]net.Conn, 0, len(c.active))
 		for conn := range c.active {
-			_ = conn.Close()
+			sockets = append(sockets, conn)
 		}
 		go func() {
+			for _, conn := range sockets {
+				_ = conn.Close()
+			}
 			c.inflight.Wait()
 			close(c.closeDone)
 		}()
 	}
 	done := c.closeDone
 	c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case <-done:
 		return nil

@@ -60,7 +60,7 @@ type logStore struct {
 	lastSyncFailed   bool
 }
 
-// Persist 总是显式确认同步，包括只有 commit 改变的 HardState。
+// Persist 确认耐久写入后才返回，包括只有 commit 改变的 HardState。
 func (s *logStore) Persist(hs raftpb.HardState, entries []raftpb.Entry) error {
 	if s.closed || s.failed {
 		return &Fault{Code: FaultStopped}
@@ -69,17 +69,27 @@ func (s *logStore) Persist(hs raftpb.HardState, entries []raftpb.Entry) error {
 		return nil
 	}
 	s.lastSyncFailed = false
+	// etcd v3.6.15 的 WAL.Save 在有新条目时已同步（切换段也会同步）。
+	// 其它 writer 及只有 HardState 的写入仍使用显式同步。
+	_, native := s.writer.(*wal.WAL)
+	syncedOnSave := native && len(entries) > 0
+	syncStarted := time.Now()
 	if err := s.writer.Save(hs, entries); err != nil {
 		return s.fail(err)
 	}
+	syncDuration := time.Since(syncStarted)
 	if s.hook != nil {
 		if err := s.hook(AfterWALSave); err != nil {
 			return s.fail(err)
 		}
 	}
-	syncStarted := time.Now()
-	syncErr := s.writer.Sync()
-	s.lastSyncNS = int64(time.Since(syncStarted))
+	var syncErr error
+	if !syncedOnSave {
+		syncStarted = time.Now()
+		syncErr = s.writer.Sync()
+		syncDuration = time.Since(syncStarted)
+	}
+	s.lastSyncNS = int64(syncDuration)
 	s.lastSyncSequence++
 	if syncErr != nil {
 		s.lastSyncFailed = true
@@ -99,7 +109,7 @@ func (s *logStore) Persist(hs raftpb.HardState, entries []raftpb.Entry) error {
 	return nil
 }
 
-// LastSyncDuration返回最近一次底层WAL Writer.Sync调用本身的耗时。
+// LastSyncDuration返回最近一次确认WAL耐久的耗时。若由Save同步，也包含该次Save的编码与写入。
 func (s *logStore) LastSyncDuration() time.Duration {
 	if s == nil {
 		return 0
@@ -107,7 +117,7 @@ func (s *logStore) LastSyncDuration() time.Duration {
 	return time.Duration(s.lastSyncNS)
 }
 
-// LastSyncSequence只在实际调用底层Writer.Sync后递增。
+// LastSyncSequence在确认WAL耐久的阶段结束后递增。
 func (s *logStore) LastSyncSequence() uint64 {
 	if s == nil {
 		return 0

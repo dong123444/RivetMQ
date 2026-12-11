@@ -60,7 +60,7 @@ func stateTestRegisterNode(action meta.ActionID, nodeUID meta.NodeUID) meta.Comm
 	}
 }
 
-func stateTestPrepareNodes(t *testing.T, store *StateStore, firstIndex uint64) uint64 {
+func stateTestPrepareNodes(t testing.TB, store *StateStore, firstIndex uint64) uint64 {
 	t.Helper()
 	for i, node := range []meta.NodeUID{"node-a", "node-b", "node-c"} {
 		index := firstIndex + uint64(i)

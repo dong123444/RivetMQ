@@ -17,6 +17,12 @@ type ReadRequest struct {
 	Query     metastore.Query
 }
 
+// IsTransientReadError 仅分类线性一致读的结果。重新读取时必须使用新的请求标识。
+func IsTransientReadError(err error) bool {
+	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrClosed) ||
+		errors.Is(err, ErrResourceBlocked) || errors.Is(err, ErrUnknown)
+}
+
 // ReadProof 记录一次已越过 quorum ReadIndex 与本机 applied 的读取事实。
 type ReadProof struct {
 	RequestID    [16]byte
@@ -57,7 +63,7 @@ func (r *Runner) registerReadState(s raft.ReadState) {
 		return
 	}
 	if r.options.Hook != nil {
-		if e := r.guardCall(metastore.FaultIO, func() error { return r.options.Hook(metastore.AfterReadState) }); e != nil {
+		if e := r.guardCall(metastore.FaultIO, string(metastore.AfterReadState), func() error { return r.options.Hook(metastore.AfterReadState) }); e != nil {
 			r.cancelRead(seq, e)
 			return
 		}
@@ -74,7 +80,7 @@ func (r *Runner) deliverReadyReads() error {
 			continue
 		}
 		if r.options.Hook != nil {
-			if e := r.guardCall(metastore.FaultIO, func() error { return r.options.Hook(metastore.BeforeReadQuery) }); e != nil {
+			if e := r.guardCall(metastore.FaultIO, string(metastore.BeforeReadQuery), func() error { return r.options.Hook(metastore.BeforeReadQuery) }); e != nil {
 				r.cancelRead(seq, e)
 				continue
 			}
@@ -82,7 +88,7 @@ func (r *Runner) deliverReadyReads() error {
 		var state metastore.StateMeta
 		var value metastore.ReadValue
 		var queryErr error
-		e := r.guardCall(metastore.FaultApply, func() error {
+		e := r.guardCall(metastore.FaultApply, "query_linearizable", func() error {
 			state, value, queryErr = r.store.Query(p.query)
 			// 过时来源是正常拒绝，不能把授权撤销升级为Raft故障。
 			if errors.Is(queryErr, metastore.ErrManagementReadStale) {
@@ -173,7 +179,7 @@ func (r *Runner) handleLocalRead(c localReadCommand) {
 	var s metastore.StateMeta
 	var v metastore.ReadValue
 	var queryErr error
-	e := r.guardCall(metastore.FaultApply, func() error {
+	e := r.guardCall(metastore.FaultApply, "query_local", func() error {
 		s, v, queryErr = r.store.Query(c.query)
 		if errors.Is(queryErr, metastore.ErrManagementReadStale) {
 			return nil

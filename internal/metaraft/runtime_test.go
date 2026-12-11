@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -286,7 +287,7 @@ func TestMetaRaftWatchdogDisablesServiceAndKeepsResourcesUntilIOExits(t *testing
 	case <-ctx.Done():
 		close(release)
 		_ = runner.Close(context.Background())
-		t.Fatal("Genesis 写事务未进入阻塞 hook")
+		t.Fatal("初始成员配置写事务未进入阻塞 hook")
 	}
 	deadline := time.Now().Add(time.Second)
 	for runner.Status().Enabled && time.Now().Before(deadline) {
@@ -306,6 +307,10 @@ func TestMetaRaftWatchdogDisablesServiceAndKeepsResourcesUntilIOExits(t *testing
 	defer cancelClose()
 	if err := runner.Close(closeCtx); err != nil {
 		t.Fatalf("I/O 退出后 Close 未完成资源关闭: %v", err)
+	}
+	if status.Fault.Code != metastore.FaultApply || status.Fault.Cause == nil ||
+		!strings.Contains(status.Fault.Cause.Error(), "operation=apply_conf_change") {
+		t.Fatalf("watchdog 故障应标明被阻塞的应用操作: code=%s cause=%v", status.Fault.Code, status.Fault.Cause)
 	}
 }
 

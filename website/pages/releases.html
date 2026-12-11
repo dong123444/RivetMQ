@@ -1,7 +1,9 @@
-<h2 id="current">RivetMQ 2.0</h2>
-<p>RivetMQ 2.0 提供节点程序、Go SDK、Client 和 Admin 接口，以及 Linux amd64 与 Windows amd64 的存储实现。试用指南使用 Go 1.26.4。</p>
+<h2 id="current">RivetMQ 2.1</h2>
+<p>RivetMQ 2.1 提供节点程序、Go SDK、Client 和 Admin 接口，以及 Linux amd64 与 Windows amd64 的存储实现。试用指南使用 Go 1.26.4。</p>
+<p>启用快照维护后，分区空闲时会分批清理旧快照，每轮最多清理四份。即使没有新消息，下一轮也会继续处理积压的快照。</p>
+<p>清理中断后再次执行时，节点会先校验当前用于恢复的快照。若找不到这份快照或校验失败，节点会保留待清理的状态文件和消息正文。<a href="/docs/maintenance/#wal-and-snapshots">了解快照与恢复</a></p>
 <h2 id="source">获取源码</h2>
-<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/2.0.zip">下载 2.0 源码 ZIP</a>，或在<a href="https://github.com/dong123444/RivetMQ">GitHub</a>浏览项目源码。源码采用 <a href="https://github.com/dong123444/RivetMQ/blob/2.0/LICENSE">Apache License 2.0</a>。ZIP 内含 Go 源码，运行需要本机 Go 工具链。</p>
+<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip">下载 2.1 源码 ZIP</a>，或在<a href="https://github.com/dong123444/RivetMQ">GitHub</a>浏览项目源码。源码采用 <a href="https://github.com/dong123444/RivetMQ/blob/V2.1/LICENSE">Apache License 2.0</a>。ZIP 内含 Go 源码，运行需要本机 Go 工具链。</p>
 <p>拿到源码后，先按<a href="/quickstart/#first-task">快速开始</a>运行本机收发测试。反馈问题时请注明使用的 RivetMQ 版本和操作系统。</p>
 <h2 id="compatibility">兼容性</h2>
 <p>Windows amd64 使用本地 NTFS，Linux amd64 使用本地 ext4。部署步骤见<a href="/docs/install/#platform-support">安装指南</a>。后续版本可能调整接口、配置和磁盘数据格式。更换版本前，请先在独立实例上验证启动、收发和数据恢复。</p>

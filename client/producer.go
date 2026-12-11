@@ -9,6 +9,7 @@ import (
 
 	apiv1 "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
 	"github.com/dong123444/RivetMQ/internal/apicontract"
+	"github.com/dong123444/RivetMQ/internal/logcodec"
 	"github.com/dong123444/RivetMQ/internal/meta"
 	"github.com/dong123444/RivetMQ/internal/queue"
 	"go.opentelemetry.io/otel"
@@ -44,6 +45,7 @@ func (m Message) clone() Message {
 	return m
 }
 
+// Publish 将单条消息发送到指定队列。若队列不存在或不可用，返回错误。
 func (p *Producer) Publish(ctx context.Context, queue QueueRef, message Message) (Result, error) {
 	items, err := p.PublishBatch(ctx, queue, []Message{message})
 	if err != nil {
@@ -52,6 +54,7 @@ func (p *Producer) Publish(ctx context.Context, queue QueueRef, message Message)
 	return items[0].Result, items[0].Err
 }
 
+// PublishBatch 将多条消息发送到指定队列。若队列不存在或不可用，返回错误。
 func (p *Producer) PublishBatch(ctx context.Context, queue QueueRef, messages []Message) ([]PublishItemResult, error) {
 	if p == nil || p.client == nil {
 		return notSentResults(len(messages), ErrInvalidArgument), ErrInvalidArgument
@@ -96,13 +99,20 @@ func messagesWithTraceContext(messages []Message, spanContext trace.SpanContext)
 	return cloned
 }
 
-func splitPublish(description QueueDescription, messages []Message) ([][]int, error) {
+type publishEnvelope struct {
+	wire      *apiv1.MessageEnvelope
+	jsonBytes int
+}
+
+// splitPublish 将消息分组为按分区索引排序的批次。每个批次的消息都属于同一个分区。
+// 若消息无法分组或超过限制，返回错误。
+func splitPublish(description QueueDescription, messages []publishEnvelope) ([][]int, error) {
 	if err := validateQueueDescription(description); err != nil {
 		return nil, err
 	}
 	buckets := make(map[uint32][]int)
 	for i, msg := range messages {
-		index := partitionIndex(msg.ID, msg.RoutingKey, uint32(len(description.Partitions)))
+		index := partitionIndex(msg.wire.GetMessageId(), msg.wire.GetRoutingKey(), uint32(len(description.Partitions)))
 		if index >= uint32(len(description.Partitions)) {
 			return nil, ErrInvalidArgument
 		}
@@ -120,50 +130,38 @@ func splitPublish(description QueueDescription, messages []Message) ([][]int, er
 	}
 	for _, index := range indices {
 		group := buckets[uint32(index)]
+		route := routes[uint32(index)]
+		target := targetProto(QueueTarget{ClusterUID: description.ClusterUID, QueueUID: description.QueueUID, PartitionUID: route.PartitionUID, PlacementEpoch: route.PlacementEpoch})
+		jsonBudget, err := logcodec.PublishBatchEnvelopeBudget(queue.QueueUID(description.QueueUID), queue.PartitionUID(route.PartitionUID))
+		if err != nil {
+			return nil, ErrInvalidArgument
+		}
 		var current []int
+		var jsonBytes, wireBytes int
 		for _, inputIndex := range group {
-			candidate := append(append([]int(nil), current...), inputIndex)
-			if len(candidate) > 32 {
+			message := messages[inputIndex]
+			itemBytes := proto.Size(&apiv1.PublishBatchRequest{Items: []*apiv1.PublishRequest{{Target: target, Envelope: message.wire}}})
+			if message.jsonBytes > jsonBudget || itemBytes > apicontract.MaxInternalCommandBytes {
+				return nil, ErrInvalidArgument
+			}
+			// 每条 protobuf 项独立计入长度。JSON 数组的项之间还需一个逗号。
+			if len(current) > 0 && (len(current) == apicontract.MaxBatchMessages || jsonBytes+1+message.jsonBytes > jsonBudget || wireBytes+itemBytes > apicontract.MaxInternalCommandBytes) {
 				batches = append(batches, current)
-				current = []int{inputIndex}
-				continue
+				current = nil
+				jsonBytes, wireBytes = 0, 0
 			}
-			request, err := publishProtoRequest(description, routes[uint32(index)], messages, candidate)
-			if err != nil {
-				return nil, err
+			if len(current) > 0 {
+				jsonBytes++
 			}
-			if proto.Size(request) > 1<<20 {
-				if len(current) == 0 {
-					return nil, ErrInvalidArgument
-				}
-				batches = append(batches, current)
-				current = []int{inputIndex}
-				request, err = publishProtoRequest(description, routes[uint32(index)], messages, current)
-				if err != nil || proto.Size(request) > 1<<20 {
-					return nil, ErrInvalidArgument
-				}
-			} else {
-				current = candidate
-			}
+			current = append(current, inputIndex)
+			jsonBytes += message.jsonBytes
+			wireBytes += itemBytes
 		}
 		if len(current) > 0 {
 			batches = append(batches, current)
 		}
 	}
 	return batches, nil
-}
-
-func publishProtoRequest(description QueueDescription, route PartitionRoute, messages []Message, indices []int) (*apiv1.PublishBatchRequest, error) {
-	target := QueueTarget{ClusterUID: description.ClusterUID, QueueUID: description.QueueUID, PartitionUID: route.PartitionUID, PlacementEpoch: route.PlacementEpoch}
-	request := &apiv1.PublishBatchRequest{Items: make([]*apiv1.PublishRequest, len(indices))}
-	for j, index := range indices {
-		envelope, err := normalizeMessage(messages[index])
-		if err != nil {
-			return nil, err
-		}
-		request.Items[j] = &apiv1.PublishRequest{Target: targetProto(target), Envelope: envelope}
-	}
-	return request, nil
 }
 
 func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Message) ([]PublishItemResult, error) {
@@ -176,7 +174,7 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 	if ref.UID == "" && ref.Name == "" {
 		return notSentResults(len(messages), ErrInvalidArgument), ErrInvalidArgument
 	}
-	envelopes := make([]*apiv1.MessageEnvelope, len(messages))
+	envelopes := make([]publishEnvelope, len(messages))
 	for i, message := range messages {
 		normalized, err := normalizeMessage(message)
 		if err != nil {
@@ -185,10 +183,6 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 		envelopes[i] = normalized
 	}
 	description, err := p.client.queueDescription(ctx, ref)
-	if err != nil {
-		return notSentResults(len(messages), err), err
-	}
-	_, err = splitPublish(description, messages)
 	if err != nil {
 		return notSentResults(len(messages), err), err
 	}
@@ -201,12 +195,15 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 		originals[i] = i
 	}
 	for attempt := 0; attempt < 2 && len(originals) > 0; attempt++ {
-		passMessages := make([]Message, len(originals))
+		passMessages := make([]publishEnvelope, len(originals))
 		for i, original := range originals {
-			passMessages[i] = messages[original]
+			passMessages[i] = envelopes[original]
 		}
 		passBatches, splitErr := splitPublish(description, passMessages)
 		if splitErr != nil {
+			if attempt == 0 {
+				return notSentResults(len(messages), splitErr), splitErr
+			}
 			for _, i := range originals {
 				results[i] = PublishItemResult{InputIndex: i, Result: Result{Outcome: OutcomeNotSent}, Err: ErrInvalidArgument}
 			}
@@ -221,7 +218,8 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 			if len(localIndices) == 0 {
 				continue
 			}
-			index := partitionIndex(passMessages[localIndices[0]].ID, passMessages[localIndices[0]].RoutingKey, uint32(len(description.Partitions)))
+			first := passMessages[localIndices[0]].wire
+			index := partitionIndex(first.GetMessageId(), first.GetRoutingKey(), uint32(len(description.Partitions)))
 			route, ok := partitionByIndex[index]
 			if !ok {
 				for _, local := range localIndices {
@@ -243,7 +241,7 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 			}
 			request := &apiv1.PublishBatchRequest{Items: make([]*apiv1.PublishRequest, len(localIndices))}
 			for j, local := range localIndices {
-				request.Items[j] = &apiv1.PublishRequest{Target: targetProto(target), Envelope: cloneEnvelope(envelopes[originals[local]])}
+				request.Items[j] = &apiv1.PublishRequest{Target: targetProto(target), Envelope: passMessages[local].wire}
 			}
 			response, started, callErr := p.client.callPublishBatch(ctx, route.LeaderEndpoint, request)
 			if callErr != nil || !started || response == nil || len(response.GetResults()) != len(localIndices) {
@@ -291,6 +289,7 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 	return results, nil
 }
 
+// validateMessages 验证消息切片是否为空、是否超过客户端限制，以及每条消息的 ID 和 Body 是否符合要求。
 func validateMessages(messages []Message) error {
 	if len(messages) < 1 {
 		return errors.New("empty publish batch")
@@ -309,6 +308,7 @@ func validateMessages(messages []Message) error {
 	return nil
 }
 
+// partitionIndex 计算给定消息 ID 和路由键的分区索引。若计算失败，返回 ^uint32(0)。
 func partitionIndex(messageID, routingKey string, count uint32) uint32 {
 	index, err := apicontract.PartitionIndex(messageID, routingKey, count)
 	if err != nil {
@@ -317,31 +317,29 @@ func partitionIndex(messageID, routingKey string, count uint32) uint32 {
 	return index
 }
 
-func normalizeMessage(message Message) (*apiv1.MessageEnvelope, error) {
+// normalizeMessage 将消息转换为可发送的规范化格式。若消息不合法，返回错误。
+func normalizeMessage(message Message) (publishEnvelope, error) {
 	headers := make([]*apiv1.Header, len(message.Headers))
 	for i, h := range message.Headers {
 		headers[i] = &apiv1.Header{Key: h.Key, Value: h.Value}
 	}
-	wire := &apiv1.MessageEnvelope{MessageId: message.ID, RoutingKey: message.RoutingKey, ContentType: message.ContentType, CorrelationId: message.CorrelationID, BusinessVersion: message.BusinessVersion, Headers: headers, Body: append([]byte(nil), message.Body...), ProducedAt: message.ProducedAt, TraceParent: message.TraceParent, TraceState: message.TraceState}
+	wire := &apiv1.MessageEnvelope{MessageId: message.ID, RoutingKey: message.RoutingKey, ContentType: message.ContentType, CorrelationId: message.CorrelationID, BusinessVersion: message.BusinessVersion, Headers: headers, Body: message.Body, ProducedAt: message.ProducedAt, TraceParent: message.TraceParent, TraceState: message.TraceState}
 	value, err := apicontract.NormalizeEnvelope(wire, 256<<10)
 	if err != nil {
-		return nil, ErrInvalidArgument
+		return publishEnvelope{}, ErrInvalidArgument
 	}
 	normalized := value.Envelope()
+	jsonBytes, err := logcodec.PublishEnvelopeJSONSize(normalized)
+	if err != nil {
+		return publishEnvelope{}, ErrInvalidArgument
+	}
 	metadata := normalized.Metadata
-	canonical := &apiv1.MessageEnvelope{MessageId: metadata.MessageID, RoutingKey: metadata.RoutingKey, ContentType: metadata.ContentType, CorrelationId: metadata.CorrelationID, BusinessVersion: metadata.BusinessVersion, ProducedAt: metadata.ProducedAt, TraceParent: metadata.TraceParent, TraceState: metadata.TraceState, Body: append([]byte(nil), normalized.Body...)}
+	canonical := &apiv1.MessageEnvelope{MessageId: metadata.MessageID, RoutingKey: metadata.RoutingKey, ContentType: metadata.ContentType, CorrelationId: metadata.CorrelationID, BusinessVersion: metadata.BusinessVersion, ProducedAt: metadata.ProducedAt, TraceParent: metadata.TraceParent, TraceState: metadata.TraceState, Body: normalized.Body}
 	canonical.Headers = make([]*apiv1.Header, len(metadata.Headers))
 	for i, h := range metadata.Headers {
 		canonical.Headers[i] = &apiv1.Header{Key: h.Key, Value: h.Value}
 	}
-	return canonical, nil
-}
-
-func cloneEnvelope(envelope *apiv1.MessageEnvelope) *apiv1.MessageEnvelope {
-	if envelope == nil {
-		return nil
-	}
-	return proto.Clone(envelope).(*apiv1.MessageEnvelope)
+	return publishEnvelope{wire: canonical, jsonBytes: jsonBytes}, nil
 }
 
 func notSentResults(count int, err error) []PublishItemResult {

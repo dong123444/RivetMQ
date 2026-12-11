@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,6 +40,27 @@ type Identity struct {
 	ResolveBootstrapPeer     func(context.Context, string) (Peer, error) `json:"-"`
 	ResolveDataPeer          func(GroupScope, string) (Peer, error)      `json:"-"`
 	ResolveDataHandshakePeer func(string) (Peer, error)                  `json:"-"`
+	peerChainCache           *peerChainCache
+}
+
+const maxPeerChainEntries = 128
+
+type peerChainKey struct {
+	certificates [sha256.Size]byte
+	san          string
+}
+
+type peerChainValidity struct {
+	notBefore time.Time
+	notAfter  time.Time
+}
+
+// peerChainCache 只保存同一份固定CA下完整证书链验证的成功结果。
+// 节点指纹、SAN、用途及请求所属作用域仍由每次调用重新检查。
+type peerChainCache struct {
+	roots   *x509.CertPool
+	mu      sync.Mutex
+	entries map[peerChainKey]peerChainValidity
 }
 
 func canonicalNodeURI(cluster, node string) string {
@@ -49,6 +72,11 @@ func cloneIdentity(identity Identity) Identity {
 	identity.Certificate = slices.Clone(identity.Certificate)
 	identity.Key = slices.Clone(identity.Key)
 	identity.Peers = slices.Clone(identity.Peers)
+	identity.peerChainCache = nil
+	roots := x509.NewCertPool()
+	if roots.AppendCertsFromPEM(identity.CA) {
+		identity.peerChainCache = &peerChainCache{roots: roots, entries: make(map[peerChainKey]peerChainValidity)}
+	}
 	return identity
 }
 
@@ -169,19 +197,11 @@ func (i Identity) authenticatedNode(state tls.ConnectionState) (string, error) {
 		return "", errors.New("TLS对端证书链不完整")
 	}
 	leaf := state.PeerCertificates[0]
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(i.CA) {
-		return "", errors.New("固定CA无效")
-	}
-	intermediates := x509.NewCertPool()
-	for _, cert := range state.PeerCertificates[1:] {
-		intermediates.AddCert(cert)
-	}
 	for _, peer := range i.Peers {
 		if err := validateLeaf(leaf, i.ClusterUID, peer.NodeUID, peer.SAN, peer.Fingerprint, true); err != nil {
 			continue
 		}
-		if _, err := leaf.Verify(x509.VerifyOptions{DNSName: peer.SAN, Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}); err == nil {
+		if err := i.verifyPeerChain(state.PeerCertificates, peer.SAN); err == nil {
 			return peer.NodeUID, nil
 		}
 	}
@@ -250,18 +270,83 @@ func (i Identity) verifyPeerState(state tls.ConnectionState, peer Peer) error {
 	if err := validateLeaf(leaf, i.ClusterUID, peer.NodeUID, peer.SAN, peer.Fingerprint, true); err != nil {
 		return err
 	}
+	return i.verifyPeerChain(state.PeerCertificates, peer.SAN)
+}
+
+func (i Identity) verifyPeerChain(certificates []*x509.Certificate, san string) error {
+	now := time.Now()
+	if i.peerChainCache != nil {
+		return i.peerChainCache.verify(certificates, san, now)
+	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(i.CA) {
-		return errors.New("引导 CA 无效")
+		return errors.New("固定CA无效")
 	}
-	intermediates := x509.NewCertPool()
-	for _, cert := range state.PeerCertificates[1:] {
-		intermediates.AddCert(cert)
+	_, err := verifyCertificateChain(roots, certificates, san, now)
+	return err
+}
+
+func (c *peerChainCache) verify(certificates []*x509.Certificate, san string, now time.Time) error {
+	digest := sha256.New()
+	var size [8]byte
+	for _, cert := range certificates {
+		if cert == nil {
+			return errors.New("TLS证书链包含空证书")
+		}
+		binary.BigEndian.PutUint64(size[:], uint64(len(cert.Raw)))
+		_, _ = digest.Write(size[:])
+		_, _ = digest.Write(cert.Raw)
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: peer.SAN, Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}); err != nil {
+	key := peerChainKey{san: san}
+	digest.Sum(key.certificates[:0])
+	c.mu.Lock()
+	validity, ok := c.entries[key]
+	c.mu.Unlock()
+	if ok && !now.Before(validity.notBefore) && now.Before(validity.notAfter) {
+		return nil
+	}
+
+	chains, err := verifyCertificateChain(c.roots, certificates, san, now)
+	if err != nil {
 		return err
 	}
+	// 只复用已验证路径的有效时间交集，时钟回拨或到期后重新验证。
+	validity = peerChainValidity{notBefore: certificates[0].NotBefore, notAfter: certificates[0].NotAfter}
+	for _, cert := range chains[0] {
+		if cert.NotBefore.After(validity.notBefore) {
+			validity.notBefore = cert.NotBefore
+		}
+		if cert.NotAfter.Before(validity.notAfter) {
+			validity.notAfter = cert.NotAfter
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxPeerChainEntries {
+		for old := range c.entries {
+			delete(c.entries, old)
+			break
+		}
+	}
+	c.entries[key] = validity
 	return nil
+}
+
+func verifyCertificateChain(roots *x509.CertPool, certificates []*x509.Certificate, san string, now time.Time) ([][]*x509.Certificate, error) {
+	if len(certificates) == 0 || certificates[0] == nil {
+		return nil, errors.New("TLS证书链没有叶证书")
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range certificates[1:] {
+		if cert == nil {
+			return nil, errors.New("TLS证书链包含空证书")
+		}
+		intermediates.AddCert(cert)
+	}
+	return certificates[0].Verify(x509.VerifyOptions{
+		DNSName: san, Roots: roots, Intermediates: intermediates, CurrentTime: now,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	})
 }
 
 func endpointURL(peer Peer) string { return "https://" + peer.Endpoint }

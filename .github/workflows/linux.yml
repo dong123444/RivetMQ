@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [normal, race]
+        mode: [normal, race-node, race-rest]
     env:
       GOTOOLCHAIN: local
       CGO_ENABLED: '1'
@@ -38,11 +38,26 @@ jobs:
           CGO_ENABLED=0 go build -mod=readonly ./...
           go vet -mod=readonly ./...
       - name: Test
+        shell: bash
         env:
           MODE: ${{ matrix.mode }}
         run: |
-          if [[ "$MODE" == race ]]; then
-            go test -mod=readonly -race -p 1 -count=1 -timeout 65m ./...
-          else
-            go test -mod=readonly -p 1 -count=1 -timeout 65m ./...
-          fi
+          case "$MODE" in
+            normal)
+              go test -mod=readonly -p 1 -count=1 -timeout 65m ./...
+              ;;
+            race-node)
+              go test -mod=readonly -race -p 1 -count=1 -timeout 65m ./internal/node
+              ;;
+            race-rest)
+              node_package=$(go list -mod=readonly ./internal/node)
+              all_packages=$(go list -mod=readonly ./...)
+              remaining_packages=$(grep -Fvx -- "$node_package" <<< "$all_packages")
+              mapfile -t packages <<< "$remaining_packages"
+              go test -mod=readonly -race -p 1 -count=1 -timeout 65m "${packages[@]}"
+              ;;
+            *)
+              echo "Unsupported test mode: $MODE" >&2
+              exit 1
+              ;;
+          esac

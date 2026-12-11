@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,27 @@ import (
 	"github.com/dong123444/RivetMQ/internal/storage"
 	"go.etcd.io/raft/v3/raftpb"
 )
+
+// TestClaimBytesRejectCarriesOccupancyForObservation 固化节点层依赖的契约：
+// 包装错误保持哨兵 errors.Is 语义，且 errors.As 可取出拒绝时刻占用。
+func TestClaimBytesRejectCarriesOccupancyForObservation(t *testing.T) {
+	budget := NewClaimBudget()
+	if ok, active := budget.acquireBytesInfo(maxActiveClaimBytes); !ok || active != 0 {
+		t.Fatalf("首次全额预留应成功：ok=%v active=%d", ok, active)
+	}
+	ok, active := budget.acquireBytesInfo(1)
+	if ok || active != maxActiveClaimBytes {
+		t.Fatalf("预算耗尽时应返回占用 %d，实得 ok=%v active=%d", maxActiveClaimBytes, ok, active)
+	}
+	reject := &ClaimBytesReject{err: ErrClaimCandidateBytes, ActiveBytes: active, RequestBytes: 1}
+	if !errors.Is(reject, ErrClaimCandidateBytes) || !errors.Is(reject, ErrClaimOverloaded) {
+		t.Fatal("包装错误丢失了哨兵层级")
+	}
+	var got *ClaimBytesReject
+	if !errors.As(reject, &got) || got.ActiveBytes != maxActiveClaimBytes {
+		t.Fatalf("errors.As 未取回占用：got=%+v", got)
+	}
+}
 
 func TestClaimBudgetEnforcesNodeWaiterAndActiveMemoryCaps(t *testing.T) {
 	budget := NewClaimBudget()
@@ -205,6 +227,138 @@ func TestClaimBudgetSaturationIsNotReportedAsEmpty(t *testing.T) {
 	if outcome.Empty {
 		t.Fatal("预算饱和返回了 EMPTY")
 	}
+	if !errors.Is(err, ErrClaimAuthorityBytes) {
+		t.Fatalf("授权读取预算拒绝应保留具体来源: %v", err)
+	}
+	budget.releaseBytes(maxActiveClaimBytes)
+	if _, active := budget.Snapshot(); active != 0 || budget.PeakBytes() != maxActiveClaimBytes {
+		t.Fatalf("释放后应保留历史峰值: active=%d peak=%d", active, budget.PeakBytes())
+	}
+}
+
+func TestClaimSkipsEmptyCandidateScanAndWakesOnPublish(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var scans atomic.Int32
+	firstAuthority := make(chan struct{})
+	var authorities atomic.Int32
+	hook := func(point storage.Point) error {
+		if point == claimBeforeAuthorityViewPoint && authorities.Add(1) == 1 {
+			close(firstAuthority)
+		}
+		if point == "after_claim_candidates" {
+			scans.Add(1)
+		}
+		return nil
+	}
+	r, err := openAuthorizedOwnerFixture(t, Options{DataDir: t.TempDir(), Identity: runnerIdentity([]uint64{1}, 1), ManualTicks: true, Hook: hook})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(ctx)
+	if err := r.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		outcome apicontract.ClaimOutcome
+		err     error
+	}
+	claim := func(wait time.Duration) <-chan answer {
+		request := claimBudgetRequest(t, 1, wait)
+		result := make(chan answer, 1)
+		go func() {
+			outcome, err := claimFixture(r, ctx, request)
+			result <- answer{outcome, err}
+		}()
+		return result
+	}
+	first := claim(600 * time.Millisecond)
+	select {
+	case <-firstAuthority:
+	case <-ctx.Done():
+		t.Fatal("未观察到首轮空队列查询")
+	}
+	for range 15 {
+		if err := r.Read(ctx, func(queue.ReadView) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if result := <-first; result.err != nil || !result.outcome.Empty {
+		t.Fatalf("空队列长轮询结果不正确: %+v", result)
+	}
+	if count := scans.Load(); count != 0 {
+		t.Fatalf("已提交计数为空时仍扫描了领取候选: scans=%d", count)
+	}
+	const wait = 2 * time.Second
+	second := claim(wait)
+	proposal, err := proposeFixtureBatch(r, ctx, testBatchPublish("wake-empty-claim"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-proposal.Done:
+		if result.Err != nil || len(result.Result.Items) != 1 || result.Result.Items[0].Code != queue.CodeApplied {
+			t.Fatalf("发布未应用: %+v", result)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if result := <-second; result.err != nil || len(result.outcome.Deliveries) != 1 {
+		t.Fatalf("提交新消息后应该唤醒领取: %+v", result)
+	}
+}
+
+func TestClaimCandidateReadUsesOnlyMetadataBudgetUntilBodyRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	budget := NewClaimBudget()
+	r, err := openAuthorizedOwnerFixture(t, Options{DataDir: t.TempDir(), Identity: runnerIdentity([]uint64{1}, 1), ManualTicks: true, ClaimBudget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(ctx)
+	if err := r.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const otherReads = maxActiveClaimBytes - serviceQueryReadBytes
+	if !budget.acquireBytes(otherReads) {
+		t.Fatal("未能建立仅剩元数据预算的场景")
+	}
+	request := claimBudgetRequest(t, 1, 0)
+	if outcome, err := claimFixture(r, ctx, request); err != nil || !outcome.Empty {
+		t.Fatalf("空候选查询应只使用元数据预算: empty=%v err=%v", outcome.Empty, err)
+	}
+	proposal, err := proposeFixtureBatch(r, ctx, testBatchPublish("claim-budget-body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-proposal.Done:
+		if result.Err != nil || len(result.Result.Items) != 1 || result.Result.Items[0].Code != queue.CodeApplied {
+			t.Fatalf("准备真实任务失败: %+v", result)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if outcome, err := claimFixture(r, ctx, request); !errors.Is(err, ErrClaimBodyBytes) || !errors.Is(err, ErrClaimOverloaded) || len(outcome.Deliveries) != 0 {
+		t.Fatalf("正文预算不足必须拒绝实际投递: deliveries=%d err=%v", len(outcome.Deliveries), err)
+	}
+	if _, active := budget.Snapshot(); active != otherReads {
+		t.Fatalf("领取返回后仍持有预算: active=%d want=%d", active, otherReads)
+	}
+	const smallBodyRoom = 8 << 10
+	budget.releaseBytes(smallBodyRoom)
+	if outcome, err := claimFixture(r, ctx, request); err != nil || len(outcome.Deliveries) != 1 {
+		t.Fatalf("小消息应在仅补足实际正文空间后完成领取: deliveries=%d err=%v", len(outcome.Deliveries), err)
+	}
+	if err := r.Read(ctx, func(queue.ReadView) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, active := budget.Snapshot(); active != otherReads-smallBodyRoom {
+		t.Fatalf("小消息领取后未归还元数据和正文预算: active=%d want=%d", active, otherReads-smallBodyRoom)
+	}
+	budget.releaseBytes(otherReads - smallBodyRoom)
 }
 
 func TestClaimLeaseCapacityUsesAll4096RealTimers(t *testing.T) {

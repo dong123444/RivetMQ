@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dong123444/RivetMQ/internal/metaraft"
+	"github.com/dong123444/RivetMQ/internal/metastore"
 	"github.com/dong123444/RivetMQ/internal/partition"
 	"github.com/dong123444/RivetMQ/internal/storage"
 	"go.etcd.io/raft/v3/raftpb"
@@ -322,7 +324,7 @@ func (s *Server) enterWorker(control bool, w http.ResponseWriter) bool {
 	s.workerMu.Lock()
 	defer s.workerMu.Unlock()
 	if s.closing || s.workerTotal >= s.limits.MaxHandlers {
-		http.Error(w, "handler capacity exceeded", http.StatusServiceUnavailable)
+		http.Error(w, handlerCapacityExceeded, http.StatusServiceUnavailable)
 		return false
 	}
 	if control {
@@ -336,7 +338,7 @@ func (s *Server) enterWorker(control bool, w http.ResponseWriter) bool {
 		s.workers.Add(1)
 		return true
 	default:
-		http.Error(w, "handler capacity exceeded", http.StatusServiceUnavailable)
+		http.Error(w, handlerCapacityExceeded, http.StatusServiceUnavailable)
 		return false
 	}
 }
@@ -624,11 +626,21 @@ func (s *Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		var request ControlRequest
 		if e = decodeCanonical(payload, &request); e != nil || validateControlRequest(request, record.Header) != nil {
-			http.Error(w, "invalid control request", http.StatusBadRequest)
+			http.Error(w, invalidControlRequest, http.StatusBadRequest)
 			return
 		}
 		response, e := s.handler.Control(ctx, peer, record.Header, request)
 		if e != nil {
+			if request.Kind == ControlMetaQuery && request.Query.Kind == metastore.QueryQueueDataRoute &&
+				metaraft.IsTransientReadError(e) {
+				http.Error(w, queueRouteUnavailable, http.StatusServiceUnavailable)
+				return
+			}
+			if request.Kind == ControlRecordServiceInstall && !errors.Is(e, metaraft.ErrUnknown) &&
+				(errors.Is(e, metaraft.ErrNotAdmitted) || errors.Is(e, metaraft.ErrNotLeader)) {
+				http.Error(w, controlProposalRejected, http.StatusConflict)
+				return
+			}
 			http.Error(w, "control request failed", http.StatusConflict)
 			return
 		}

@@ -63,6 +63,10 @@ type Options struct {
 	MetricsHandler http.Handler
 	TracerProvider trace.TracerProvider
 	Ready          func() bool
+	// ObserveClaimResult 记录公开 Client 监听器的 Claim 请求结果，回调可并发执行且不得阻塞请求处理。
+	ObserveClaimResult func(result string, duration time.Duration, limitReason string)
+	// ObserveClaimRejectActive 记录字节预算拒绝时刻的领取活动字节占用（字节），与 ObserveClaimResult 同样不得阻塞。
+	ObserveClaimRejectActive func(activeBytes float64)
 }
 
 // EndpointSet 只在三个 listener 都成功绑定后由 Endpoints 暴露。
@@ -102,6 +106,7 @@ type contextKey uint8
 const (
 	leaseContextKey contextKey = iota + 1
 	sessionContextKey
+	claimRPCContextKey
 )
 
 // New 验证 listener、TLS 与硬预算，并创建尚未开始接纳的服务。
@@ -143,8 +148,8 @@ func New(options Options) (*Server, error) {
 		closeDone:       make(chan struct{}),
 		httpBaseCtx:     context.Background(),
 	}
-	server.clientGRPC = newGRPCServer(server.clientAdmission, options.Backend, options.TracerProvider, serverTLS(options.Client.TLS, "h2"), clientLimits)
-	server.adminGRPC = newGRPCServer(server.adminAdmission, options.Backend, options.TracerProvider, serverTLS(options.Admin.TLS, "h2"), adminLimits)
+	server.clientGRPC = newGRPCServer(server.clientAdmission, options.Backend, options.TracerProvider, serverTLS(options.Client.TLS, "h2"), clientLimits, options.ObserveClaimResult, options.ObserveClaimRejectActive)
+	server.adminGRPC = newGRPCServer(server.adminAdmission, options.Backend, options.TracerProvider, serverTLS(options.Admin.TLS, "h2"), adminLimits, nil, nil)
 	apiv1.RegisterClientServer(server.clientGRPC, &clientService{Backend: options.Backend})
 	apiv1.RegisterAdminServer(server.adminGRPC, &adminService{Backend: options.Backend})
 	server.httpServer = &http.Server{
@@ -300,7 +305,7 @@ func (s *Server) Close(ctx context.Context) error {
 	}
 }
 
-func newGRPCServer(adm *admission, backend Backend, provider trace.TracerProvider, tlsConfig *tls.Config, limits Limits) *grpc.Server {
+func newGRPCServer(adm *admission, backend Backend, provider trace.TracerProvider, tlsConfig *tls.Config, limits Limits, observeClaimResult func(string, time.Duration, string), observeClaimRejectActive func(float64)) *grpc.Server {
 	return grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
 		grpc.MaxRecvMsgSize(limits.MaxRecvMsgBytes),
@@ -308,8 +313,25 @@ func newGRPCServer(adm *admission, backend Backend, provider trace.TracerProvide
 		grpc.MaxHeaderListSize(uint32(limits.MaxMetadataBytes)),
 		grpc.MaxConcurrentStreams(uint32(max(1, min(1024, adm.limits.MaxHandlers)))),
 		grpc.InTapHandle(func(ctx context.Context, info *tap.Info) (context.Context, error) {
+			observe := observeClaimResult != nil && info.FullMethodName == apiv1.Client_Claim_FullMethodName
+			var started time.Time
+			if observe {
+				started = time.Now()
+			}
+			// Tap 拒绝会在 gRPC 产生结束事件之前返回，由入口直接计数。
+			reject := func(err error, reason string) (context.Context, error) {
+				if observe {
+					rpcStatus, ok := status.FromError(err)
+					code := rpcStatus.Code()
+					if !ok {
+						code = codes.PermissionDenied // gRPC 对非 Status 的 Tap 错误使用此状态。
+					}
+					observeClaimResult(claimStatusResult(code), time.Since(started), reason)
+				}
+				return nil, err
+			}
 			if metadataSize(ctx) > adm.limits.MaxMetadataBytes {
-				return nil, status.Error(codes.ResourceExhausted, "public API metadata budget exhausted")
+				return reject(status.Error(codes.ResourceExhausted, "public API metadata budget exhausted"), "metadata")
 			}
 			class, ok := classifyMethod(info.FullMethodName)
 			if !ok {
@@ -317,11 +339,11 @@ func newGRPCServer(adm *admission, backend Backend, provider trace.TracerProvide
 			}
 			reservation, err := adm.acquire(class)
 			if err != nil {
-				return nil, err
+				return reject(err, "listener")
 			}
 			return context.WithValue(ctx, leaseContextKey, reservation), nil
 		}),
-		grpc.StatsHandler(&rpcStats{}),
+		grpc.StatsHandler(&rpcStats{observeClaimResult: observeClaimResult, observeClaimRejectActive: observeClaimRejectActive}),
 		grpc.UnaryInterceptor(unaryInterceptor(backend, provider)),
 	)
 }
@@ -513,16 +535,127 @@ func operationSpanName(method string) (string, bool) {
 	return name, ok
 }
 
-type rpcStats struct{}
+type rpcStats struct {
+	observeClaimResult       func(string, time.Duration, string)
+	observeClaimRejectActive func(float64)
+}
 
-func (s *rpcStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context { return ctx }
+type claimRPCObservation struct {
+	result           string
+	limitReason      string
+	rejectActiveByte float64 // >0 表示本次请求遇到过带占用快照的字节预算拒绝。
+}
+
+// SetClaimLimitReason 由同步 Claim 处理链标注进入最终响应的限流来源。
+func SetClaimLimitReason(ctx context.Context, reason string) {
+	if claim, exists := ctx.Value(claimRPCContextKey).(*claimRPCObservation); exists {
+		claim.limitReason = reason
+	}
+}
+
+// SetClaimRejectActiveBytes 标注字节预算拒绝时刻的活动字节占用，供直方图观测。
+func SetClaimRejectActiveBytes(ctx context.Context, activeBytes uint64) {
+	if activeBytes == 0 {
+		return
+	}
+	if claim, exists := ctx.Value(claimRPCContextKey).(*claimRPCObservation); exists {
+		claim.rejectActiveByte = float64(activeBytes)
+	}
+}
+
+func (s *rpcStats) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	if s.observeClaimResult != nil && info.FullMethodName == apiv1.Client_Claim_FullMethodName {
+		return context.WithValue(ctx, claimRPCContextKey, &claimRPCObservation{})
+	}
+	return ctx
+}
+
 func (s *rpcStats) HandleRPC(ctx context.Context, value stats.RPCStats) {
-	if _, ok := value.(*stats.End); ok {
+	switch event := value.(type) {
+	case *stats.OutPayload:
+		if claim, exists := ctx.Value(claimRPCContextKey).(*claimRPCObservation); exists {
+			response, _ := event.Payload.(*apiv1.ClaimResponse)
+			claim.result = claimResponseResult(response)
+		}
+	case *stats.End:
 		if reservation, exists := ctx.Value(leaseContextKey).(*lease); exists {
 			reservation.release()
 		}
+		if claim, exists := ctx.Value(claimRPCContextKey).(*claimRPCObservation); exists {
+			result := claim.result
+			if event.Error != nil {
+				result = claimStatusResult(status.Code(event.Error))
+			} else if result == "" {
+				result = "unknown"
+				if err := ctx.Err(); err != nil {
+					result = claimStatusResult(status.FromContextError(err).Code())
+				}
+			}
+			s.observeClaimResult(result, event.EndTime.Sub(event.BeginTime), claim.limitReason)
+			if claim.rejectActiveByte > 0 && s.observeClaimRejectActive != nil {
+				s.observeClaimRejectActive(claim.rejectActiveByte)
+			}
+		}
 	}
 }
+
+func claimStatusResult(code codes.Code) string {
+	switch code {
+	case codes.ResourceExhausted:
+		return "resource_exhausted"
+	case codes.DeadlineExceeded:
+		return "deadline_exceeded"
+	case codes.Canceled:
+		return "canceled"
+	case codes.Unavailable:
+		return "unavailable"
+	case codes.Unauthenticated:
+		return "unauthenticated"
+	case codes.PermissionDenied:
+		return "permission_denied"
+	case codes.InvalidArgument:
+		return "invalid_argument"
+	case codes.Internal, codes.Unknown, codes.DataLoss:
+		return "internal"
+	default:
+		return "rejected"
+	}
+}
+
+func claimResponseResult(response *apiv1.ClaimResponse) string {
+	switch response.GetResult().GetCode() {
+	case apiv1.ResultCode_RESULT_CODE_APPLIED:
+		if len(response.GetDeliveries()) > 0 {
+			return "delivered"
+		}
+	case apiv1.ResultCode_RESULT_CODE_EMPTY:
+		if len(response.GetDeliveries()) == 0 {
+			return "empty"
+		}
+	case apiv1.ResultCode_RESULT_CODE_NOT_LEADER:
+		return "not_leader"
+	case apiv1.ResultCode_RESULT_CODE_RATE_LIMITED, apiv1.ResultCode_RESULT_CODE_NODE_OVERLOADED, apiv1.ResultCode_RESULT_CODE_APPLY_BACKPRESSURE, apiv1.ResultCode_RESULT_CODE_TOO_MANY_WAITERS:
+		return "resource_exhausted"
+	case apiv1.ResultCode_RESULT_CODE_METADATA_UNAVAILABLE, apiv1.ResultCode_RESULT_CODE_AUTHORITY_UNAVAILABLE:
+		return "unavailable"
+	case apiv1.ResultCode_RESULT_CODE_OUTCOME_UNKNOWN, apiv1.ResultCode_RESULT_CODE_UNSPECIFIED:
+		return "unknown"
+	case apiv1.ResultCode_RESULT_CODE_CLAIM_BUFFER_TOO_SMALL:
+		return "response_too_small"
+	case apiv1.ResultCode_RESULT_CODE_UNAUTHENTICATED:
+		return "unauthenticated"
+	case apiv1.ResultCode_RESULT_CODE_PERMISSION_DENIED:
+		return "permission_denied"
+	case apiv1.ResultCode_RESULT_CODE_INVALID_COMMAND:
+		return "invalid_argument"
+	case apiv1.ResultCode_RESULT_CODE_STORAGE_IO_FAULT:
+		return "internal"
+	default:
+		return "rejected"
+	}
+	return "internal"
+}
+
 func (s *rpcStats) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
 func (s *rpcStats) HandleConn(context.Context, stats.ConnStats)                       {}
 

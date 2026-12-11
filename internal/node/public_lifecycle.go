@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"time"
 
 	"github.com/dong123444/RivetMQ/internal/auth"
 	"github.com/dong123444/RivetMQ/internal/meta"
@@ -76,14 +77,22 @@ func (r *Runtime) startPublicAPI() error {
 	convert := func(options PublicListenerOptions) publicapi.ListenerOptions {
 		return publicapi.ListenerOptions{ListenAddress: options.ListenAddress, AdvertiseEndpoint: options.AdvertiseEndpoint, TLS: serverTLS.Clone(), Limits: options.Limits}
 	}
+	var observeClaimResult func(string, time.Duration, string)
+	var observeClaimRejectActive func(float64)
+	if r.observer != nil && r.observer.recorder != nil {
+		observeClaimResult = r.observer.recorder.RecordClaimRequest
+		observeClaimRejectActive = r.observer.recorder.RecordClaimRejectActive
+	}
 	server, err := publicapi.New(publicapi.Options{
-		Client:         convert(r.options.Public.Client),
-		Admin:          convert(r.options.Public.Admin),
-		HTTP:           convert(r.options.Public.HTTP),
-		Backend:        r,
-		MetricsHandler: r.publicMetricsHandler(),
-		Ready:          r.publicReady,
-		TracerProvider: r.publicTracerProvider(),
+		Client:                   convert(r.options.Public.Client),
+		Admin:                    convert(r.options.Public.Admin),
+		HTTP:                     convert(r.options.Public.HTTP),
+		Backend:                  r,
+		MetricsHandler:           r.publicMetricsHandler(),
+		Ready:                    r.publicReady,
+		TracerProvider:           r.publicTracerProvider(),
+		ObserveClaimResult:       observeClaimResult,
+		ObserveClaimRejectActive: observeClaimRejectActive,
 	})
 	if err != nil {
 		return err

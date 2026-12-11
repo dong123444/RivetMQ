@@ -347,7 +347,7 @@ func (r *Runtime) openLocalPartition(ctx context.Context, topology metastore.Que
 		return nil, err
 	}
 	defer unlock()
-	runner, err := openPartition(partition.Options{DataDir: directory, Identity: plan.identity, Transport: r.transport.Data(), SnapshotTransport: r.transport.Snapshots(), PeerBindings: plan.bindings, CreationGate: creation, JoinGate: resume, AuthGate: authGate, PlacementEpoch: part.PlacementEpoch, DataTarget: dataTarget, ClaimBudget: r.claimBudget, AdmissionLimits: r.admissionLimits, PublishBudget: r.publishBudget, SnapshotBudget: r.snapshotBudget, EventSink: r.publicPartitionEventSink(), OperationObserver: r.publicOperationObserver()})
+	runner, err := openPartition(partition.Options{DataDir: directory, Identity: plan.identity, Transport: r.transport.Data(), SnapshotTransport: r.transport.Snapshots(), PeerBindings: plan.bindings, CreationGate: creation, JoinGate: resume, AuthGate: authGate, PlacementEpoch: part.PlacementEpoch, DataTarget: dataTarget, ClaimBudget: r.claimBudget, AdmissionLimits: r.admissionLimits, PublishBudget: r.publishBudget, SnapshotBudget: r.snapshotBudget, EventSink: r.publicPartitionEventSink(), OperationObserver: r.publicOperationObserver(), ElectionTick: r.options.RaftElectionTick})
 	if err != nil {
 		gate.stop()
 		return nil, err
@@ -389,7 +389,7 @@ func (r *Runtime) openLocalPartition(ctx context.Context, topology metastore.Que
 
 func (r *Runtime) readMetaWithID(ctx context.Context, query metastore.Query, requestID [16]byte) (metaraft.ReadProof, error) {
 	metaRunner := r.meta.Load()
-	if metaRunner == nil && query.Kind == metastore.QueryQueueTopology && query.ManagementClaim == (meta.ServiceClaim{}) && query.Authority == nil && query.NodeUID == "" && query.PartitionUID == "" && query.Name == "" && query.ActionID == "" && query.AuditSequence == 0 && query.Cursor == nil && query.WorkflowCursor == nil && query.ReplacementCursor == nil && query.Limit == 0 && query.KeyID == "" && query.RoleID == "" && query.Instance == (meta.ServiceInstanceID{}) {
+	if metaRunner == nil && (query.Kind == metastore.QueryQueueTopology || query.Kind == metastore.QueryQueueDataRoute) && query.ManagementClaim == (meta.ServiceClaim{}) && query.Authority == nil && query.NodeUID == "" && query.PartitionUID == "" && query.Name == "" && query.ActionID == "" && query.AuditSequence == 0 && query.Cursor == nil && query.WorkflowCursor == nil && query.ReplacementCursor == nil && query.Limit == 0 && query.KeyID == "" && query.RoleID == "" && query.Instance == (meta.ServiceInstanceID{}) {
 		if err := query.Validate(); err != nil {
 			return metaraft.ReadProof{}, err
 		}
@@ -418,6 +418,11 @@ func (r *Runtime) readMetaWithID(ctx context.Context, query metastore.Query, req
 		return metaraft.ReadProof{}, err
 	}
 	response, err := r.client.Control(ctx, header, raftplane.ControlRequest{Kind: raftplane.ControlMetaQuery, Nonce: requestID, Query: &query})
+	if query.Kind == metastore.QueryQueueDataRoute && errors.Is(err, raftplane.ErrInvalidControlRequest) {
+		// 旧 Meta 节点会在执行前拒绝新查询类型，兼容期仍执行完整的线性一致读取。
+		query.Kind = metastore.QueryQueueTopology
+		response, err = r.client.Control(ctx, header, raftplane.ControlRequest{Kind: raftplane.ControlMetaQuery, Nonce: requestID, Query: &query})
+	}
 	if err != nil {
 		return metaraft.ReadProof{}, err
 	}

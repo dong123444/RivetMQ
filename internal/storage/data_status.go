@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -8,6 +9,38 @@ import (
 	"github.com/dong123444/RivetMQ/internal/queue"
 	"go.etcd.io/bbolt"
 )
+
+// ReadCommittedPartitionStatus 读取同一已提交位点的队列身份、六态计数和队首，无需打开读事务。
+func (s *StateStore) ReadCommittedPartitionStatus() (StateMeta, queue.QueueState, dataquery.Value, error) {
+	view := s.loadCommittedView()
+	if view == nil {
+		return StateMeta{}, queue.QueueState{}, dataquery.Value{}, ErrCommittedViewUnavailable
+	}
+	if view.meta.GenesisPosition.Index == 0 {
+		return StateMeta{}, queue.QueueState{}, dataquery.Value{}, dataquery.ErrQueryUnavailable
+	}
+	value := dataquery.Value{Outcome: dataquery.OutcomeOK, PartitionCounts: view.counts, ReadyHead: view.readyHead, ReadyHeadKnown: true}
+	return cloneDataQueryMeta(view.meta), view.queue, value, nil
+}
+
+func partitionStatusReadyHead(tx *bbolt.Tx, applied uint64) (queue.Position, error) {
+	ready := tx.Bucket([]byte(BucketReady))
+	if ready == nil {
+		return queue.Position{}, dataQueryCorrupt(errors.New("PartitionStatus 查询缺少 ready bucket"))
+	}
+	key, _ := ready.Cursor().First()
+	if key == nil {
+		return queue.Position{}, nil
+	}
+	if len(key) < 13 {
+		return queue.Position{}, dataQueryCorrupt(errors.New("ready 队首键无效"))
+	}
+	head := queue.Position{Index: binary.BigEndian.Uint64(key[:8]), Ordinal: binary.BigEndian.Uint32(key[8:12])}
+	if head.Validate() != nil || head.Index > applied {
+		return queue.Position{}, dataQueryCorrupt(errors.New("ready 队首位置无效"))
+	}
+	return head, nil
+}
 
 // dataQueryPartitionStatus 在当前 ReadData storage 事务中返回六类状态的精确计数。
 // 超过资源预算时返回全未知预算结果，不暴露已经累计的部分计数。
@@ -20,17 +53,23 @@ func dataQueryPartitionStatusWithLimits(tx *bbolt.Tx, view *txView, budget *data
 		return dataquery.Value{}, dataQueryCorrupt(errors.New("PartitionStatus 查询缺少任务 bucket 或事务视图"))
 	}
 	budget.maxScan = maxBytes
+	// 队首从 ready 索引首键获取，不依赖完整任务扫描能否在预算内完成。
+	head, err := partitionStatusReadyHead(tx, meta.AppliedIndex)
+	if err != nil {
+		return dataquery.Value{}, err
+	}
+	result := dataquery.Value{Outcome: dataquery.OutcomeBudgetExceeded, ReadyHead: head, ReadyHeadKnown: true}
 	counts := dataquery.PartitionCounts{}
 	cursor := tx.Bucket([]byte(BucketTasks)).Cursor()
 	var scanned int
 	for key, raw := cursor.First(); key != nil; key, raw = cursor.Next() {
 		if scanned >= maxTasks {
-			return dataquery.Value{Outcome: dataquery.OutcomeBudgetExceeded}, nil
+			return result, nil
 		}
 		if err := budget.cursorRow(BucketTasks, key, raw); err != nil {
 			var limit dataquery.BudgetError
 			if errors.As(err, &limit) {
-				return dataquery.Value{Outcome: dataquery.OutcomeBudgetExceeded}, nil
+				return result, nil
 			}
 			return dataquery.Value{}, err
 		}
@@ -46,7 +85,7 @@ func dataQueryPartitionStatusWithLimits(tx *bbolt.Tx, view *txView, budget *data
 		if err != nil {
 			var limit dataquery.BudgetError
 			if errors.As(err, &limit) {
-				return dataquery.Value{Outcome: dataquery.OutcomeBudgetExceeded}, nil
+				return result, nil
 			}
 			return dataquery.Value{}, err
 		}
@@ -77,5 +116,6 @@ func dataQueryPartitionStatusWithLimits(tx *bbolt.Tx, view *txView, budget *data
 	if err := view.Err(); err != nil {
 		return dataquery.Value{}, dataQueryCorrupt(err)
 	}
-	return dataquery.Value{Outcome: dataquery.OutcomeOK, PartitionCounts: counts}, nil
+	result.Outcome, result.PartitionCounts = dataquery.OutcomeOK, counts
+	return result, nil
 }

@@ -71,6 +71,66 @@ func completeRetentionTask(t *testing.T, e *timerEngine, res *recoveryResources,
 	applyCooldownCommand(t, e, res, queue.Command{Kind: queue.CmdACK, EntryID: id, ACK: &queue.ACKInput{TokenHash: queue.TokenHash{3}}})
 }
 
+func TestRetentionKeepsVerifiedPrefixAfterUnrelatedCommit(t *testing.T) {
+	e, res, _ := cooldownWindowFixture(t, nil)
+	completeRetentionTask(t, e, res, queue.EntryID{PartitionUID: "p", Position: queue.Position{Index: 4}})
+	for range 31 {
+		task := applyCooldownCommand(t, e, res, runnerPublish()).EntryID
+		completeRetentionTask(t, e, res, task)
+	}
+	sample := func(clearWindow bool) float64 {
+		return testing.AllocsPerRun(5, func() {
+			m, _, err := res.state.CommittedView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := res.state.ApplyNoop(raftpb.Entry{Index: m.AppliedIndex + 1, Term: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if clearWindow {
+				e.retentionSnapshot = nil
+			}
+			if commands, err := e.dueRetention(0); err != nil || len(commands) != 0 {
+				t.Fatalf("未到期窗口返回清理命令：%v %v", commands, err)
+			}
+		})
+	}
+	cold := sample(true)
+	warm := sample(false)
+	if warm*2 >= cold {
+		t.Fatalf("无关提交后重读已验证前缀：冷窗口分配 %.0f 次，复用窗口分配 %.0f 次", cold, warm)
+	}
+}
+
+func TestCooldownDoesNotScanTasksWhenCommittedDLQIsEmpty(t *testing.T) {
+	var visits atomic.Int32
+	e, res, clock := cooldownWindowFixture(t, func(p storage.Point) error {
+		if p == "before_state_task_visit" {
+			visits.Add(1)
+		}
+		return nil
+	})
+	before := visits.Load()
+	for range 3 {
+		applyCooldownCommand(t, e, res, runnerPublish())
+		if commands, err := e.dueCooldowns(0); err != nil || len(commands) != 0 {
+			t.Fatal(commands, err)
+		}
+	}
+	if visits.Load() != before {
+		t.Fatalf("无死信时仍扫描任务表 %d 次", visits.Load()-before)
+	}
+	id := queue.EntryID{PartitionUID: "p", Position: queue.Position{Index: 4}}
+	enterCooldownDLQ(t, e, res, id)
+	if commands, err := e.dueCooldowns(0); err != nil || len(commands) != 0 || visits.Load() != before+1 {
+		t.Fatal("出现首条死信后未恢复扫描", commands, err)
+	}
+	clock.tick.Store(int64(queue.DefaultTaskPolicy(1).RedriveCooldown))
+	if commands, err := e.dueCooldowns(clock.Now()); err != nil || len(commands) != 1 || commands[0].EntryID != id {
+		t.Fatal("到期死信未进入冷却候选", commands, err)
+	}
+}
+
 func TestRetentionReuseElapsedPruneAndNewCandidate(t *testing.T) {
 	var reads atomic.Int32
 	e, res, _ := cooldownWindowFixture(t, func(p storage.Point) error {
@@ -302,6 +362,7 @@ func TestCooldownReuseFailureDoesNotAdvanceWatermark(t *testing.T) {
 		}
 		return nil
 	})
+	enterCooldownDLQ(t, e, res, queue.EntryID{PartitionUID: "p", Position: queue.Position{Index: 4}})
 	if _, err := e.dueCooldowns(0); err != nil {
 		t.Fatal(err)
 	}
@@ -355,6 +416,7 @@ func TestCooldownReuseRejectsChangedScanWatermark(t *testing.T) {
 		return nil
 	})
 	res = resource
+	enterCooldownDLQ(t, e, res, queue.EntryID{PartitionUID: "p", Position: queue.Position{Index: 4}})
 	change.Store(true)
 	commands, err := e.dueCooldowns(0)
 	if err != nil || len(commands) != 0 || e.cooldownScanKnown {

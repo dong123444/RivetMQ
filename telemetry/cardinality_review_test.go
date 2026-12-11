@@ -12,7 +12,7 @@ import (
 
 // TestActualMetricSeriesStayWithinConfiguredBudget 按真实导出模型统计全部序列，包含直方图各bucket。
 func TestActualMetricSeriesStayWithinConfiguredBudget(t *testing.T) {
-	for _, tc := range []struct{ limit, scopes int }{{2048, 55}, {2200, 60}} {
+	for _, tc := range []struct{ limit, scopes int }{{minSeriesLimit, 1}, {2048, 52}, {2200, 57}} {
 		t.Run(fmt.Sprintf("limit-%d", tc.limit), func(t *testing.T) {
 			verifyActualMetricSeriesBudget(t, tc.limit, tc.scopes)
 		})

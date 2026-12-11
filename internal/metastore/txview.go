@@ -27,6 +27,7 @@ const (
 	QueryAction                     QueryKind = "ACTION"
 	QueryAudit                      QueryKind = "AUDIT"
 	QueryQueueTopology              QueryKind = "QUEUE_TOPOLOGY"
+	QueryQueueDataRoute             QueryKind = "QUEUE_DATA_ROUTE"
 	QueryNodeAssignments            QueryKind = "NODE_ASSIGNMENTS"
 	QueryClusterNodes               QueryKind = "CLUSTER_NODES"
 	QueryAuthSnapshot               QueryKind = "AUTH_SNAPSHOT"
@@ -309,6 +310,11 @@ func (q Query) Validate() error {
 	case QueryQueueTopology:
 		if targets != 1 || q.QueueUID == "" || q.Cursor != nil || q.Limit != 0 {
 			return errors.New("QUEUE_TOPOLOGY 查询必须仅包含 Queue UID")
+		}
+		return validateText(string(q.QueueUID))
+	case QueryQueueDataRoute:
+		if targets != 1 || q.QueueUID == "" || q.ManagementClaim != (meta.ServiceClaim{}) || q.Cursor != nil || q.Limit != 0 {
+			return errors.New("QUEUE_DATA_ROUTE 仅供固定 Meta 成员按 Queue UID 读取数据路由")
 		}
 		return validateText(string(q.QueueUID))
 	case QueryPartitionCatalog:

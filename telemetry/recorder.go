@@ -38,6 +38,7 @@ const (
 	maxEventBytes           = 2048
 	maxEventStringBytes     = 128
 	maxMetricsResponseBytes = 8 << 20
+	slowStorageStageLog     = 50 * time.Millisecond
 )
 
 type Identity struct {
@@ -176,6 +177,7 @@ type NodeSnapshot struct {
 	PendingBytes                   uint64
 	InflightPublishBytes           uint64
 	ClaimWaiters, ClaimActiveBytes uint64
+	ClaimPeakBytes                 uint64
 	QuerySlots, QueryBytes         uint64
 	SnapshotTransfers              uint64
 	ApplyLagEntries, ApplyLagBytes uint64
@@ -200,6 +202,7 @@ type PartitionSnapshot struct {
 	QueueUID, PartitionUID           string
 	Leader, Ready, ResourceBlocked   bool
 	TaskCountsKnown, OldestAgeKnown  bool
+	OldestAvailableAgeKnown          bool
 	TaskCountsExpiresAt              time.Time
 	LocalElections                   uint64
 	QuorumKnown                      bool
@@ -344,6 +347,56 @@ func (r *Recorder) Record(event Event) bool {
 	}
 }
 
+// RecordClaimRequestResult 计入预建的节点级计数器，无需进入异步事件队列。
+func (r *Recorder) RecordClaimRequestResult(result string) {
+	r.RecordClaimRequest(result, -1, "")
+}
+
+// RecordClaimRequest 计入请求结果、延迟和固定限流原因。
+func (r *Recorder) RecordClaimRequest(result string, duration time.Duration, limitReason string) {
+	if r == nil || r.metrics == nil || r.closed.Load() {
+		return
+	}
+	counter := r.metrics.claimRequestCounts[result]
+	if counter == nil {
+		return
+	}
+	counter.Inc()
+	if r.metrics.claimLatency == nil || duration < 0 {
+		return
+	}
+	if result == "resource_exhausted" {
+		limit := r.metrics.claimLimitCounts[limitReason]
+		if limit == nil {
+			limit = r.metrics.claimLimitCounts["other"]
+		}
+		limit.Inc()
+	}
+	switch result {
+	case "delivered", "empty", "resource_exhausted":
+	default:
+		result = "other"
+	}
+	r.metrics.claimLatency.WithLabelValues(result).Observe(duration.Seconds())
+}
+
+// RecordClaimRejectActive 记录一次字节预算领取拒绝时刻的活动字节占用。
+func (r *Recorder) RecordClaimRejectActive(activeBytes float64) {
+	if r == nil || r.metrics == nil || r.metrics.claimRejectActive == nil || r.closed.Load() || activeBytes <= 0 {
+		return
+	}
+	r.metrics.claimRejectActive.Observe(activeBytes)
+}
+
+// RecordMetaTopologyRead 记录一次完整的拓扑查询及其中实际发出的重试次数。
+func (r *Recorder) RecordMetaTopologyRead(duration time.Duration, retries int) {
+	if r == nil || r.metrics == nil || r.metrics.metaTopologyRead == nil || r.closed.Load() || duration < 0 || retries < 0 {
+		return
+	}
+	r.metrics.metaTopologyRead.Observe(duration.Seconds())
+	r.metrics.metaTopologyRetry.Add(float64(retries))
+}
+
 // UpdateSnapshot 先校验整个快照和scope预算，再原子替换可见快照。
 func (r *Recorder) UpdateSnapshot(snapshot Snapshot) error {
 	if r == nil || r.closed.Load() {
@@ -479,6 +532,9 @@ func (r *Recorder) eventWorker() {
 func (r *Recorder) processEvent(event Event) {
 	r.metrics.observeEvent(event)
 	if r.options.Writer == nil {
+		return
+	}
+	if event.Signal == SignalStorageStage && event.Duration < slowStorageStageLog {
 		return
 	}
 	line, err := json.Marshal(struct {

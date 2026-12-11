@@ -182,6 +182,8 @@ func (s publicPartitionEventSink) Emit(event partition.Event) {
 	case "STORAGE_STAGE":
 		output.Signal = telemetry.SignalStorageStage
 		output.Stage = telemetry.StorageStage(event.Stage)
+		// 阶段耗时只表示采到了时长，真实故障由 STORAGE_FAILURE 单独记录。
+		output.Code = telemetry.ResultAccepted
 	case "CLAIM":
 		output.Signal = telemetry.SignalDeliveryCount
 		output.DeliveryCount = event.DeliveryCount
@@ -349,6 +351,7 @@ func (o *publicObserver) collectSnapshot(r *Runtime) error {
 	}
 	if r.claimBudget != nil {
 		node.ClaimWaiters, node.ClaimActiveBytes = r.claimBudget.Snapshot()
+		node.ClaimPeakBytes = r.claimBudget.PeakBytes()
 	}
 	if r.snapshotBudget != nil {
 		node.SnapshotTransfers = r.snapshotBudget.InFlight()
@@ -422,7 +425,7 @@ func (o *publicObserver) collectSnapshot(r *Runtime) error {
 	for _, group := range queryGroups {
 		scope := observationScope{queueUID: string(group.plan.scope.QueueUID), partitionUID: string(group.plan.scope.PartitionUID)}
 		if sample, ok := counts[scope]; ok {
-			o.taskCounts[scope] = sample
+			o.taskCounts[scope] = sample.withPrevious(o.taskCounts[scope])
 		} else {
 			delete(o.taskCounts, scope)
 		}
@@ -472,8 +475,12 @@ func (o *publicObserver) collectSnapshot(r *Runtime) error {
 			part.DLQ = sample.counts.DLQ
 			part.Completed = sample.counts.Completed
 			part.Discarded = sample.counts.Discarded
-			part.TaskCountsKnown = true
+			part.TaskCountsKnown = !sample.countsUnknown
 			part.TaskCountsExpiresAt = sample.observedAt.Add(publicTaskCountsTTL)
+			if status.Leader && status.Term == sample.term && sample.readyKnown {
+				part.OldestAvailableAgeKnown = true
+				part.OldestAvailableSeconds = sample.observedAt.Sub(sample.firstSeen).Seconds()
+			}
 		} else {
 			delete(o.taskCounts, scope)
 		}

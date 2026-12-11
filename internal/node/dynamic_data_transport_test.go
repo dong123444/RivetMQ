@@ -138,6 +138,38 @@ func TestDynamicDataRF3ReplicatesFailsOverAndReopensWAL(t *testing.T) {
 	if leader < 0 {
 		t.Fatal("没有实际DATA leader")
 	}
+	followerIndex := (leader + 1) % len(nodes)
+	follower := nodes[followerIndex]
+	followerGroup := follower.groupForQueuePart(definition.UID, part.UID)
+	followerStatus := followerGroup.runner.Status()
+	if !followerStatus.Enabled || followerStatus.Leader || followerStatus.Applied == 0 || followerStatus.Applied != followerStatus.Commit || followerStatus.PersistedIndex < followerStatus.Applied {
+		t.Fatalf("未取得已追平的实际DATA跟随副本：%+v", followerStatus)
+	}
+	follower.runSnapshotMaintenancePass(1)
+	follower.snapshotMaintainMu.Lock()
+	observed, tracked := follower.snapshotLastTick[followerGroup.plan.scope]
+	follower.snapshotMaintainMu.Unlock()
+	if !tracked || observed.applied < followerStatus.Applied {
+		t.Fatalf("周期维护未观察已追平的跟随副本：tracked=%v applied=%d", tracked, observed.applied)
+	}
+	manifest, err := follower.CreateSnapshot(ctx, followerGroup.plan.scope)
+	if err != nil || manifest.Index < followerStatus.Applied {
+		t.Fatalf("跟随副本无法发布并压缩本地快照：index=%d error=%v", manifest.Index, err)
+	}
+	if got := followerGroup.runner.Status(); got.SnapshotIndex != manifest.Index || got.Term != followerStatus.Term || got.Leader {
+		t.Fatalf("本地快照变更了跟随副本的角色或任期：%+v", got)
+	}
+	followerOptions := follower.options
+	if err := follower.Close(ctx); err != nil {
+		t.Fatal("关闭已压缩跟随副本失败", err)
+	}
+	nodes[followerIndex] = openDataRuntimeFixture(t, followerOptions)
+	waitServiceOwnedForTest(t, ctx, nodes[followerIndex])
+	nodes[followerIndex].serviceDataPausedForTest.Store(false)
+	waitFacts([]int{followerIndex}, manifest.Index)
+	if got := nodes[followerIndex].groupForQueuePart(definition.UID, part.UID).runner.Status(); got.SnapshotIndex != manifest.Index {
+		t.Fatalf("跟随副本未从自己的持久快照恢复：%+v", got)
+	}
 	old := nodes[leader]
 	options := old.options
 	if err := old.Close(ctx); err != nil {

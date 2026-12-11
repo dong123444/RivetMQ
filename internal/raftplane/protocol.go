@@ -521,7 +521,7 @@ func validateControlRequest(r ControlRequest, header Header) error {
 			if own.ClusterUID != meta.ClusterUID(header.Scope.ClusterUID) || own.MetaGroupUID != meta.MetaGroupUID(header.Scope.MetaGroupUID) || own.Instance.NodeUID != meta.NodeUID(header.FromNode) || own.Instance.BootID != header.BootID {
 				return errors.New("自身替换来源与固定Meta传输主体不符")
 			}
-		case metastore.QueryMeta, metastore.QueryNode, metastore.QueryClusterNodes, metastore.QueryQueue, metastore.QueryPartition, metastore.QueryQueueName, metastore.QueryAction, metastore.QueryAudit, metastore.QueryQueueTopology, metastore.QueryNodeAssignments, metastore.QueryOperation, metastore.QueryInitialCatalog:
+		case metastore.QueryMeta, metastore.QueryNode, metastore.QueryClusterNodes, metastore.QueryQueue, metastore.QueryPartition, metastore.QueryQueueName, metastore.QueryAction, metastore.QueryAudit, metastore.QueryQueueTopology, metastore.QueryQueueDataRoute, metastore.QueryNodeAssignments, metastore.QueryOperation, metastore.QueryInitialCatalog:
 		case metastore.QueryServiceSession, metastore.QueryService:
 			if r.Query.ManagementClaim != (meta.ServiceClaim{}) {
 				return errors.New("服务身份事实只供固定Meta内部协调查询")

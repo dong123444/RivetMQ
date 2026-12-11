@@ -1,4 +1,4 @@
-# RivetMQ 2.0
+# RivetMQ 2.1
 
 **官网** [https://mingxiangji.cn/](https://mingxiangji.cn/)
 
@@ -10,7 +10,7 @@ RivetMQ 由个人开发维护。官网与演示集群共用一台配置有限的
 
 ## 在本机跑通一条任务
 
-[下载 2.0 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/2.0.zip) 并解压，或运行 `git clone -b 2.0 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证发布、消费与 ACK。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。
+[下载 2.1 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip) 并解压，或运行 `git clone -b V2.1 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证发布、消费与 ACK。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。
 
 ```sh
 go test -mod=readonly -count=1 -v -run '^TestPublicEnrollmentAutomaticService$' ./internal/node
@@ -24,10 +24,10 @@ go test -mod=readonly -count=1 -v -run '^TestPublicEnrollmentAutomaticService$' 
 
 向集群管理员获取集群 ID、可达的 Client 和 Admin TLS 地址、CA 证书、测试队列的 UID 及 API Key。下面的示例需要 `cluster.inspect`、目标队列的 `queue.inspect`、`queue.publish` 和 `queue.consume` 权限。
 
-在应用的 Go 模块中安装与 RivetMQ 2.0 对应的 SDK。
+在应用的 Go 模块中安装与 RivetMQ 2.1 对应的 SDK。
 
 ```sh
-go get github.com/dong123444/RivetMQ/client@2.0
+go get github.com/dong123444/RivetMQ/client@V2.1
 ```
 
 用 `client.New` 配置 TLS、API Key、连接地址和请求期限。导入 `context`、`fmt` 和 SDK 包，将下面的代码放在返回 `error` 的函数中，使用已初始化的 `sdk` 和应用的 `ctx`。 [完整连接配置](docs/public-api.md)

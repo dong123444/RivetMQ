@@ -48,20 +48,30 @@ type StateMeta struct {
 var ErrCommittedViewUnavailable = errors.New("提交事实不可用")
 
 type committedStateView struct {
-	meta   StateMeta
-	counts dataquery.PartitionCounts
+	meta      StateMeta
+	counts    dataquery.PartitionCounts
+	queue     queue.QueueState
+	readyHead queue.Position
 }
 
 // CommittedView只复制最近已确认提交的同水位事实，不访问数据库或等待应用锁。
 func (s *StateStore) CommittedView() (StateMeta, dataquery.PartitionCounts, error) {
-	if s == nil || s.viewClosed.Load() {
-		return StateMeta{}, dataquery.PartitionCounts{}, ErrCommittedViewUnavailable
-	}
-	v := s.committedView.Load()
-	if v == nil || s.viewClosed.Load() {
+	v := s.loadCommittedView()
+	if v == nil {
 		return StateMeta{}, dataquery.PartitionCounts{}, ErrCommittedViewUnavailable
 	}
 	return cloneDataQueryMeta(v.meta), v.counts, nil
+}
+
+func (s *StateStore) loadCommittedView() *committedStateView {
+	if s == nil || s.viewClosed.Load() {
+		return nil
+	}
+	v := s.committedView.Load()
+	if s.viewClosed.Load() {
+		return nil
+	}
+	return v
 }
 
 func adjustCommittedCount(c *dataquery.PartitionCounts, state queue.TaskState, add bool) error {
@@ -127,6 +137,23 @@ func (s *StateStore) RebuildCommittedView() error {
 			return err
 		}
 		v := newTxView(tx, s.identity)
+		if view.meta.GenesisPosition.Index != 0 {
+			view.queue = v.Queue()
+			retention := v.Retention()
+			if err = v.Err(); err != nil {
+				return err
+			}
+			if view.queue.Fence.Position.Index > view.meta.AppliedIndex {
+				return errors.New("重建提交事实时 Queue fence 超出应用位点")
+			}
+			if err = dataQueryValidateAppliedStream(view.meta, retention); err != nil {
+				return err
+			}
+			view.readyHead, err = partitionStatusReadyHead(tx, view.meta.AppliedIndex)
+			if err != nil {
+				return err
+			}
+		}
 		bucket := tx.Bucket([]byte(BucketTasks))
 		if bucket == nil {
 			return errors.New("提交事实缺少任务bucket")
@@ -255,6 +282,9 @@ func (s *StateStore) ApplyGenesis(entry raftpb.Entry, genesis logcodec.Genesis) 
 		q := queue.QueueState{QueueUID: s.identity.Scope.QueueUID, PartitionUID: s.identity.Scope.PartitionUID, OwnerGroupUID: s.identity.Scope.OwnerGroupUID, OwnerState: queue.OwnerActive, Fence: queue.QueueFence{Epoch: 1, Mode: queue.ModeActive, Position: meta.GenesisPosition}}
 		if err := statePut(tx, BucketMeta, metaKeyQueue, q); err != nil {
 			return err
+		}
+		if candidate := s.viewCandidate; candidate != nil {
+			candidate.queue = q
 		}
 		return statePut(tx, BucketMeta, metaKeyRetention, queue.RetentionState{OwnerGroupUID: s.identity.Scope.OwnerGroupUID})
 	})
@@ -890,6 +920,7 @@ func removeTaskIndexes(tx *bbolt.Tx, task queue.TaskRecord) error {
 
 func (s *StateStore) applyBatch(tx *bbolt.Tx, batch queue.MutationBatch) error {
 	view := newTxView(tx, s.identity)
+	candidate := s.viewCandidate
 	for _, task := range batch.TaskWrites {
 		if err := task.Validate(); err != nil {
 			return err
@@ -901,7 +932,7 @@ func (s *StateStore) applyBatch(tx *bbolt.Tx, batch queue.MutationBatch) error {
 		if view.err != nil {
 			return view.err
 		}
-		if candidate := s.viewCandidate; candidate != nil {
+		if candidate != nil {
 			if ok {
 				if err := adjustCommittedCount(&candidate.counts, old.State, false); err != nil {
 					return err
@@ -944,6 +975,9 @@ func (s *StateStore) applyBatch(tx *bbolt.Tx, batch queue.MutationBatch) error {
 		}
 		if err := statePut(tx, BucketMeta, metaKeyQueue, q); err != nil {
 			return err
+		}
+		if candidate != nil {
+			candidate.queue = q
 		}
 	}
 	for _, r := range batch.RenewReceiptWrites {
@@ -1018,7 +1052,7 @@ func (s *StateStore) applyBatch(tx *bbolt.Tx, batch queue.MutationBatch) error {
 		if !ok {
 			return errors.New("待删任务缺失")
 		}
-		if candidate := s.viewCandidate; candidate != nil {
+		if candidate != nil {
 			if err := adjustCommittedCount(&candidate.counts, old.State, false); err != nil {
 				return err
 			}
@@ -1057,6 +1091,13 @@ func (s *StateStore) applyBatch(tx *bbolt.Tx, batch queue.MutationBatch) error {
 		if err := tx.Bucket([]byte(BucketActionSequence)).Delete(keySequence(uint64(r.Sequence))); err != nil {
 			return errors.Join(ErrDBTransaction, err)
 		}
+	}
+	if candidate != nil && (len(batch.TaskWrites) != 0 || len(batch.TaskDeletes) != 0) {
+		head, err := partitionStatusReadyHead(tx, candidate.meta.AppliedIndex+1)
+		if err != nil {
+			return err
+		}
+		candidate.readyHead = head
 	}
 	return nil
 }

@@ -39,26 +39,35 @@ type Options struct {
 	DevelopmentSingleHost bool              `json:"development_single_host"`
 	Limits                raftplane.Limits  `json:"limits"`
 	Public                *PublicOptions    `json:"public,omitempty"`
-	CA                    []byte            `json:"-"`
-	Certificate           []byte            `json:"-"`
-	Key                   []byte            `json:"-"`
+	// 快照周期维护开关：间隔<=0或阈值==0时关闭本节点的周期性快照+压缩+代际退休。
+	SnapshotMaintenanceInterval  time.Duration `json:"snapshot_maintenance_interval"`
+	SnapshotMaintenanceThreshold uint64        `json:"snapshot_maintenance_threshold"`
+	// RaftElectionTick放宽Meta与数据分区的选举超时（tick数，100ms/tick）；0=沿用默认10。
+	// 共享小机器上GC/CPU抖动容易超过1秒默认值，触发误判失联的选主风暴与发布长尾。
+	RaftElectionTick int    `json:"raft_election_tick"`
+	CA               []byte `json:"-"`
+	Certificate      []byte `json:"-"`
+	Key              []byte `json:"-"`
 }
 
 type bootstrapDescription struct {
-	ClusterUID            meta.ClusterUID      `json:"cluster_uid"`
-	NodeUID               meta.NodeUID         `json:"node_uid"`
-	MetaGroupUID          meta.MetaGroupUID    `json:"meta_group_uid"`
-	MetaPeers             []bootstrapMetaPeer  `json:"meta_peers"`
-	Peers                 []bootstrapTrustPeer `json:"peers"`
-	DataDir               string               `json:"data_dir"`
-	ListenAddress         string               `json:"listen_address"`
-	DevelopmentSingleNode bool                 `json:"development_single_node"`
-	DevelopmentSingleHost bool                 `json:"development_single_host"`
-	Limits                bootstrapLimits      `json:"limits"`
-	Public                *PublicOptions       `json:"public,omitempty"`
-	CAFile                string               `json:"ca_file"`
-	CertificateFile       string               `json:"certificate_file"`
-	KeyFile               string               `json:"key_file"`
+	ClusterUID                   meta.ClusterUID      `json:"cluster_uid"`
+	NodeUID                      meta.NodeUID         `json:"node_uid"`
+	MetaGroupUID                 meta.MetaGroupUID    `json:"meta_group_uid"`
+	MetaPeers                    []bootstrapMetaPeer  `json:"meta_peers"`
+	Peers                        []bootstrapTrustPeer `json:"peers"`
+	DataDir                      string               `json:"data_dir"`
+	ListenAddress                string               `json:"listen_address"`
+	DevelopmentSingleNode        bool                 `json:"development_single_node"`
+	DevelopmentSingleHost        bool                 `json:"development_single_host"`
+	Limits                       bootstrapLimits      `json:"limits"`
+	Public                       *PublicOptions       `json:"public,omitempty"`
+	SnapshotMaintenanceInterval  time.Duration        `json:"snapshot_maintenance_interval"`
+	SnapshotMaintenanceThreshold uint64               `json:"snapshot_maintenance_threshold"`
+	RaftElectionTick             int                  `json:"raft_election_tick"`
+	CAFile                       string               `json:"ca_file"`
+	CertificateFile              string               `json:"certificate_file"`
+	KeyFile                      string               `json:"key_file"`
 }
 
 type bootstrapMetaPeer struct {
@@ -189,7 +198,7 @@ func DecodeBootstrap(r io.Reader, configDir string) (Options, error) {
 		}
 		peers[i] = raftplane.Peer{NodeUID: peer.NodeUID, Endpoint: peer.Endpoint, SAN: peer.SAN, FaultDomain: peer.FaultDomain, Fingerprint: fingerprint}
 	}
-	options := Options{ClusterUID: description.ClusterUID, NodeUID: description.NodeUID, MetaGroupUID: description.MetaGroupUID, MetaPeers: metaPeers, Peers: peers, DataDir: description.DataDir, ListenAddress: description.ListenAddress, DevelopmentSingleNode: description.DevelopmentSingleNode, DevelopmentSingleHost: description.DevelopmentSingleHost, Limits: description.Limits.raftLimits(), Public: description.Public, CA: ca, Certificate: cert, Key: key}
+	options := Options{ClusterUID: description.ClusterUID, NodeUID: description.NodeUID, MetaGroupUID: description.MetaGroupUID, MetaPeers: metaPeers, Peers: peers, DataDir: description.DataDir, ListenAddress: description.ListenAddress, DevelopmentSingleNode: description.DevelopmentSingleNode, DevelopmentSingleHost: description.DevelopmentSingleHost, Limits: description.Limits.raftLimits(), Public: description.Public, SnapshotMaintenanceInterval: description.SnapshotMaintenanceInterval, SnapshotMaintenanceThreshold: description.SnapshotMaintenanceThreshold, RaftElectionTick: description.RaftElectionTick, CA: ca, Certificate: cert, Key: key}
 	if err := options.Validate(); err != nil {
 		return Options{}, err
 	}
@@ -268,7 +277,7 @@ func validateBootstrapKeys(data []byte) error {
 		}
 		return nil
 	}
-	if err := check(root, keySet("cluster_uid", "node_uid", "meta_group_uid", "meta_peers", "peers", "data_dir", "listen_address", "development_single_node", "development_single_host", "limits", "public", "ca_file", "certificate_file", "key_file"), "root"); err != nil {
+	if err := check(root, keySet("cluster_uid", "node_uid", "meta_group_uid", "meta_peers", "peers", "data_dir", "listen_address", "development_single_node", "development_single_host", "limits", "public", "snapshot_maintenance_interval", "snapshot_maintenance_threshold", "raft_election_tick", "ca_file", "certificate_file", "key_file"), "root"); err != nil {
 		return err
 	}
 	for _, field := range []string{"meta_peers", "peers"} {
@@ -393,6 +402,10 @@ func (o Options) Validate() error {
 	}
 	if err := o.Public.Validate(); err != nil {
 		return err
+	}
+	// RaftElectionTick为0时沿用runner默认；置位必须显著大于心跳并留出合理上界。
+	if o.RaftElectionTick != 0 && (o.RaftElectionTick < 3 || o.RaftElectionTick > 200) {
+		return errors.New("raft_election_tick必须为0或3至200之间的tick数")
 	}
 	if len(o.MetaPeers) != 1 && len(o.MetaPeers) != 3 {
 		return errors.New("固定Meta初始成员必须为1或3个voters")

@@ -4,7 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math/rand/v2"
+	"net/url"
 	"reflect"
+	"sync"
+	"time"
 
 	apiv1 "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
 	"github.com/dong123444/RivetMQ/internal/apicontract"
@@ -14,6 +18,7 @@ import (
 	"github.com/dong123444/RivetMQ/internal/metaraft"
 	"github.com/dong123444/RivetMQ/internal/metastore"
 	"github.com/dong123444/RivetMQ/internal/partition"
+	"github.com/dong123444/RivetMQ/internal/publicapi"
 	"github.com/dong123444/RivetMQ/internal/queue"
 	"github.com/dong123444/RivetMQ/internal/raftplane"
 	"go.etcd.io/raft/v3/raftpb"
@@ -172,6 +177,29 @@ func (r *Runtime) publicClaim(ctx context.Context, session auth.Session, wire *a
 		return &apiv1.ClaimResponse{Result: publicNotLeaderResult(target)}, nil
 	}
 	if err != nil {
+		switch {
+		case errors.Is(err, partition.ErrTooManyClaimWaiters):
+			publicapi.SetClaimLimitReason(ctx, "waiters")
+		case errors.Is(err, partition.ErrClaimReaderBudget):
+			publicapi.SetClaimLimitReason(ctx, "readers")
+		case errors.Is(err, partition.ErrClaimAuthorityBytes):
+			publicapi.SetClaimLimitReason(ctx, "authority_bytes")
+		case errors.Is(err, partition.ErrClaimCandidateBytes):
+			publicapi.SetClaimLimitReason(ctx, "candidate_bytes")
+		case errors.Is(err, partition.ErrClaimBodyBytes):
+			publicapi.SetClaimLimitReason(ctx, "body_bytes")
+		case errors.Is(err, partition.ErrClaimBytesBudget):
+			publicapi.SetClaimLimitReason(ctx, "active_bytes")
+		case errors.Is(err, partition.ErrClaimOverloaded), errors.Is(err, partition.ErrNotAdmitted):
+			publicapi.SetClaimLimitReason(ctx, "owner_capacity")
+		case errors.Is(err, auth.ErrResourceLimit):
+			publicapi.SetClaimLimitReason(ctx, "authority")
+		}
+		// 字节预算拒绝附带拒绝时刻占用，供直方图还原抓取间隔内的真实占用。
+		var reject *partition.ClaimBytesReject
+		if errors.As(err, &reject) {
+			publicapi.SetClaimRejectActiveBytes(ctx, reject.ActiveBytes)
+		}
 		return nil, publicOwnerStatus(err)
 	}
 	response, err := apicontract.MapClaimOutcome(target, outcome)
@@ -331,10 +359,17 @@ func (r *Runtime) resolvePublicTarget(ctx context.Context, session auth.Session,
 	}
 	owner, lifecycleEpoch, err := r.authorizePublicTargetOperation(ctx, session, target, operation)
 	if err != nil {
+		if operation == queue.CmdClaim && errors.Is(err, auth.ErrResourceLimit) {
+			publicapi.SetClaimLimitReason(ctx, "authority")
+		}
 		return meta.QueueDefinition{}, logcodec.Scope{}, publicOwnerStatus(err)
 	}
-	proof, err := r.readMetaWithID(ctx, metastore.Query{Kind: metastore.QueryQueueTopology, QueueUID: target.QueueUID}, randomNonce())
+	collect := operation != queue.CmdPublish && operation != queue.CmdPublishBatch
+	proof, err := r.readObservedPublicQueueDataRoute(ctx, target.QueueUID, collect)
 	if err != nil {
+		if operation == queue.CmdClaim && errors.Is(err, raftplane.ErrHandlerCapacity) {
+			publicapi.SetClaimLimitReason(ctx, "meta")
+		}
 		return meta.QueueDefinition{}, logcodec.Scope{}, publicOwnerStatus(err)
 	}
 	if proof.ClusterUID != r.options.ClusterUID || proof.MetaGroupUID != r.options.MetaGroupUID || proof.ReadIndex == 0 || proof.AppliedIndex < proof.ReadIndex {
@@ -362,6 +397,138 @@ func (r *Runtime) resolvePublicTarget(ctx context.Context, session auth.Session,
 		return meta.QueueDefinition{}, logcodec.Scope{}, publicOwnerStatus(errors.Join(partition.ErrNotLeader, err))
 	}
 	return topology.Definition.Clone(), scope, nil
+}
+
+func (r *Runtime) readObservedPublicQueueDataRoute(ctx context.Context, uid queue.QueueUID, collect bool) (metaraft.ReadProof, error) {
+	return r.publicTopologyReads.read(ctx, r.externalCtx, uid, collect, 200*time.Microsecond, func(readCtx context.Context) (metaraft.ReadProof, error) {
+		if r.observer == nil || r.observer.recorder == nil {
+			return readPublicQueueDataRoute(readCtx, uid, r.readMetaWithID)
+		}
+		started := time.Now()
+		attempts := 0
+		proof, err := readPublicQueueDataRoute(readCtx, uid, func(ctx context.Context, query metastore.Query, nonce [16]byte) (metaraft.ReadProof, error) {
+			attempts++
+			return r.readMetaWithID(ctx, query, nonce)
+		})
+		r.observer.recorder.RecordMetaTopologyRead(time.Since(started), max(0, attempts-1))
+		return proof, err
+	})
+}
+
+type publicTopologyReads struct {
+	mu      sync.Mutex
+	pending map[queue.QueueUID]*topologyReadBatch
+}
+
+type topologyReadBatch struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	proof   metaraft.ReadProof
+	err     error
+}
+
+func (r *publicTopologyReads) read(ctx, lifetime context.Context, uid queue.QueueUID, collect bool, window time.Duration, read func(context.Context) (metaraft.ReadProof, error)) (metaraft.ReadProof, error) {
+	if err := ctx.Err(); err != nil {
+		return metaraft.ReadProof{}, err
+	}
+	r.mu.Lock()
+	batch := r.pending[uid]
+	if batch == nil {
+		// 发布可以加入尚未发出的读，单独到达时不等待收集。
+		if !collect || lifetime == nil {
+			r.mu.Unlock()
+			return read(ctx)
+		}
+		batchCtx, cancel := context.WithCancel(lifetime)
+		batch = &topologyReadBatch{done: make(chan struct{}), cancel: cancel}
+		if r.pending == nil {
+			r.pending = make(map[queue.QueueUID]*topologyReadBatch)
+		}
+		r.pending[uid] = batch
+		go r.run(batchCtx, uid, batch, window, read)
+	}
+	batch.waiters++
+	r.mu.Unlock()
+	select {
+	case <-batch.done:
+		if err := ctx.Err(); err != nil {
+			return metaraft.ReadProof{}, err
+		}
+		proof := batch.proof
+		proof.Value = proof.Value.Clone()
+		return proof, batch.err
+	case <-ctx.Done():
+		r.mu.Lock()
+		batch.waiters--
+		if batch.waiters == 0 {
+			if r.pending[uid] == batch {
+				delete(r.pending, uid)
+			}
+			batch.cancel()
+		}
+		r.mu.Unlock()
+		return metaraft.ReadProof{}, ctx.Err()
+	}
+}
+
+func (r *publicTopologyReads) run(ctx context.Context, uid queue.QueueUID, batch *topologyReadBatch, window time.Duration, read func(context.Context) (metaraft.ReadProof, error)) {
+	defer close(batch.done)
+	defer batch.cancel()
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	r.mu.Lock()
+	if r.pending[uid] == batch {
+		delete(r.pending, uid)
+	}
+	r.mu.Unlock()
+	// 先停止接纳，再发独立ReadIndex。读开始之后到达的请求必须取得自己的更新证明。
+	if err := ctx.Err(); err != nil {
+		batch.err = err
+		return
+	}
+	batch.proof, batch.err = read(ctx)
+}
+
+// readPublicQueueDataRoute 只对接纳前的线性一致路由读取退避，每次仍生成独立的读请求标识。
+func readPublicQueueDataRoute(ctx context.Context, uid queue.QueueUID, read func(context.Context, metastore.Query, [16]byte) (metaraft.ReadProof, error)) (metaraft.ReadProof, error) {
+	const maxRetries = 3
+	query := metastore.Query{Kind: metastore.QueryQueueDataRoute, QueueUID: uid}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return metaraft.ReadProof{}, err
+		}
+		proof, err := read(ctx, query, randomNonce())
+		localUnavailable := metaraft.IsTransientReadError(err)
+		if !localUnavailable && !errors.Is(err, raftplane.ErrQueueRouteUnavailable) &&
+			!errors.Is(err, raftplane.ErrHandlerCapacity) && !retryablePublicMetaConnectionError(err) {
+			return proof, err
+		}
+		if attempt == maxRetries {
+			if localUnavailable {
+				err = errors.Join(raftplane.ErrQueueRouteUnavailable, err)
+			}
+			return proof, err
+		}
+		delay := 20 * time.Millisecond << attempt
+		timer := time.NewTimer(delay + rand.N(delay))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return metaraft.ReadProof{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// 远端请求封装的短暂连接错误可对只读 Meta 操作重试，本地存储读取错误保留原语义。
+func retryablePublicMetaConnectionError(err error) bool {
+	var request *url.Error
+	return errors.As(err, &request) && retryableRaftPlaneRead(err)
 }
 
 // authorizePublicTargetOperation 先用当前已安装的Auth authority检查实际操作权限，再做内部target proof读取。
@@ -1019,12 +1186,14 @@ func publicOwnerStatus(err error) error {
 		return status.Error(codes.Canceled, "request canceled")
 	case errors.Is(err, context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "request deadline exceeded")
-	case errors.Is(err, partition.ErrNotAdmitted), errors.Is(err, auth.ErrResourceLimit):
+	case errors.Is(err, partition.ErrNotAdmitted), errors.Is(err, auth.ErrResourceLimit),
+		errors.Is(err, partition.ErrClaimOverloaded), errors.Is(err, partition.ErrTooManyClaimWaiters), errors.Is(err, raftplane.ErrHandlerCapacity):
 		return status.Error(codes.ResourceExhausted, "resource exhausted")
 	case errors.Is(err, partition.ErrStopped), errors.Is(err, auth.ErrServiceSealed), errors.Is(err, ErrExternalNotReady),
 		errors.Is(err, partition.ErrNotLeader), errors.Is(err, metaraft.ErrNotLeader), errors.Is(err, metaraft.ErrClosed), errors.Is(err, metaraft.ErrNotAdmitted):
 		return status.Error(codes.Unavailable, "service unavailable")
-	case errors.Is(err, partition.ErrNotReady), errors.Is(err, auth.ErrAuthorityUnavailable):
+	case errors.Is(err, partition.ErrNotReady), errors.Is(err, auth.ErrAuthorityUnavailable),
+		errors.Is(err, raftplane.ErrQueueRouteUnavailable), retryablePublicMetaConnectionError(err):
 		return status.Error(codes.Unavailable, "service unavailable")
 	default:
 		return status.Error(codes.Internal, "internal service error")

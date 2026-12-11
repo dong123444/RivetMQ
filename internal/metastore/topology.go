@@ -77,8 +77,7 @@ func (a NodeAssignments) Clone() NodeAssignments {
 	return clone
 }
 
-func readQueueTopology(tx *bolt.Tx, uid queue.QueueUID) (QueueTopology, bool, error) {
-	view := &boltReadView{tx: tx}
+func readQueueDataRoute(view *boltReadView, uid queue.QueueUID) (QueueTopology, bool, error) {
 	definition, found := view.Queue(uid)
 	if view.Error() != nil {
 		return QueueTopology{}, false, view.Error()
@@ -90,7 +89,6 @@ func readQueueTopology(tx *bolt.Tx, uid queue.QueueUID) (QueueTopology, bool, er
 		return QueueTopology{}, false, errors.New("Queue topology 定义无效")
 	}
 	topology := QueueTopology{Definition: definition.Clone(), Partitions: make([]meta.PartitionDefinition, 0, len(definition.Partitions))}
-	nodes := make(map[meta.NodeUID]meta.NodeRecord)
 	for _, partitionUID := range definition.Partitions {
 		part, ok := view.Partition(partitionUID)
 		if !ok || view.Error() != nil || part.ValidateFor(definition) != nil {
@@ -100,7 +98,23 @@ func readQueueTopology(tx *bolt.Tx, uid queue.QueueUID) (QueueTopology, bool, er
 			return QueueTopology{}, false, errors.New("Queue topology Partition 缺失或无效")
 		}
 		topology.Partitions = append(topology.Partitions, part.Clone())
+	}
+	return topology, true, nil
+}
+
+func readQueueTopology(tx *bolt.Tx, uid queue.QueueUID) (QueueTopology, bool, error) {
+	view := &boltReadView{tx: tx}
+	topology, found, err := readQueueDataRoute(view, uid)
+	if err != nil || !found {
+		return QueueTopology{}, found, err
+	}
+	nodes := make(map[meta.NodeUID]meta.NodeRecord)
+	for _, part := range topology.Partitions {
 		for _, placement := range part.Replicas {
+			// 同一只读事务内，已校验的节点记录可供其他分区复用。
+			if _, found := nodes[placement.NodeUID]; found {
+				continue
+			}
 			node, ok := view.Node(placement.NodeUID)
 			if !ok || view.Error() != nil {
 				if view.Error() != nil {

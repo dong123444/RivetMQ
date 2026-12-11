@@ -29,6 +29,8 @@ type claimWaiter struct {
 	io             *serviceReadIO
 	prepared       *claimPreparation
 	authorityReady bool
+	emptyAtTerm    uint64
+	emptyAtIndex   uint64
 }
 
 func (r *Runner) signalClaimWake() {
@@ -191,6 +193,7 @@ func (r *Runner) claimWaiterState(w *claimWaiter) error {
 }
 
 func (r *Runner) refreshClaimAuthority(w *claimWaiter) error {
+	w.emptyAtTerm, w.emptyAtIndex = 0, 0
 	if !w.request.authorized {
 		w.authorityReady = true
 		return nil

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +15,10 @@ import (
 	"github.com/dong123444/RivetMQ/internal/apicontract"
 	"github.com/dong123444/RivetMQ/internal/auth"
 	"github.com/dong123444/RivetMQ/internal/metaraft"
+	"github.com/dong123444/RivetMQ/internal/metastore"
 	"github.com/dong123444/RivetMQ/internal/partition"
 	"github.com/dong123444/RivetMQ/internal/queue"
+	"github.com/dong123444/RivetMQ/internal/raftplane"
 	"github.com/dong123444/RivetMQ/internal/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -34,6 +38,11 @@ func TestPublicOwnerStatusMapsTransientOwnerAndContextErrors(t *testing.T) {
 		{name: "external-not-ready", err: ErrExternalNotReady, want: codes.Unavailable},
 		{name: "context-canceled", err: context.Canceled, want: codes.Canceled},
 		{name: "context-deadline", err: context.DeadlineExceeded, want: codes.DeadlineExceeded},
+		{name: "claim-active-budget", err: partition.ErrClaimOverloaded, want: codes.ResourceExhausted},
+		{name: "claim-waiter-limit", err: partition.ErrTooManyClaimWaiters, want: codes.ResourceExhausted},
+		{name: "meta-handler-capacity", err: raftplane.ErrHandlerCapacity, want: codes.ResourceExhausted},
+		{name: "meta-route-unavailable", err: errors.Join(raftplane.ErrQueueRouteUnavailable, metaraft.ErrUnknown), want: codes.Unavailable},
+		{name: "meta-remote-eof", err: &url.Error{Op: "Post", Err: io.EOF}, want: codes.Unavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			wrapped := fmt.Errorf("private owner detail: %w", test.err)
@@ -45,6 +54,116 @@ func TestPublicOwnerStatusMapsTransientOwnerAndContextErrors(t *testing.T) {
 				t.Fatalf("owner 内部错误不应原样泄漏给客户端: %v", got)
 			}
 		})
+	}
+}
+
+func TestReadPublicQueueDataRouteRetriesOnlyTransientReads(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		returns []error
+		cancel  bool
+		want    error
+	}{
+		{name: "recovers", returns: []error{raftplane.ErrHandlerCapacity, raftplane.ErrHandlerCapacity, nil}},
+		{name: "remote-eof-recovers", returns: []error{&url.Error{Op: "Post", Err: io.EOF}, nil}},
+		{name: "local-meta-leader-changed", returns: []error{metaraft.ErrNotLeader, nil}},
+		{name: "local-meta-read-capacity", returns: []error{metaraft.ErrResourceBlocked, nil}},
+		{name: "local-meta-read-lost-its-quorum", returns: []error{metaraft.ErrUnknown, nil}},
+		{name: "remote-meta-route-unavailable", returns: []error{raftplane.ErrQueueRouteUnavailable, nil}},
+		{name: "local-meta-read-retry-budget", returns: []error{metaraft.ErrUnknown, metaraft.ErrUnknown, metaraft.ErrUnknown, metaraft.ErrUnknown}, want: raftplane.ErrQueueRouteUnavailable},
+		{name: "limited", returns: []error{raftplane.ErrHandlerCapacity, raftplane.ErrHandlerCapacity, raftplane.ErrHandlerCapacity, raftplane.ErrHandlerCapacity}, want: raftplane.ErrHandlerCapacity},
+		{name: "permission-error", returns: []error{auth.ErrPermissionDenied}, want: auth.ErrPermissionDenied},
+		{name: "local-eof", returns: []error{io.EOF}, want: io.EOF},
+		{name: "canceled", returns: []error{raftplane.ErrHandlerCapacity}, cancel: true, want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			nonces := make(map[[16]byte]bool)
+			calls := 0
+			proof, err := readPublicQueueDataRoute(ctx, "queue-test", func(readCtx context.Context, query metastore.Query, nonce [16]byte) (metaraft.ReadProof, error) {
+				if readCtx != ctx || query.Kind != metastore.QueryQueueDataRoute || query.QueueUID != "queue-test" || nonce == ([16]byte{}) || nonces[nonce] || calls >= len(tc.returns) {
+					t.Fatal("重试改变了读取范围、预算或复用了请求标识")
+				}
+				nonces[nonce] = true
+				err := tc.returns[calls]
+				calls++
+				if tc.cancel {
+					cancel()
+				}
+				return metaraft.ReadProof{ReadIndex: uint64(calls)}, err
+			})
+			if !errors.Is(err, tc.want) || calls != len(tc.returns) || (err == nil && proof.ReadIndex != uint64(calls)) {
+				t.Fatalf("拓扑读取结果不符: calls=%d index=%d err=%v", calls, proof.ReadIndex, err)
+			}
+		})
+	}
+}
+
+func TestPublicTopologyBatchSealsBeforeReadAndIgnoresIndividualCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	firstCtx, cancelFirst := context.WithCancel(ctx)
+	defer cancelFirst()
+	var reads publicTopologyReads
+	const uid = queue.QueueUID("queue-cohort")
+	started := make(chan uint64, 2)
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Uint64
+	fetch := func(readCtx context.Context) (metaraft.ReadProof, error) {
+		index := calls.Add(1)
+		started <- index
+		if index == 1 {
+			select {
+			case <-release:
+			case <-readCtx.Done():
+				return metaraft.ReadProof{}, readCtx.Err()
+			}
+		}
+		return metaraft.ReadProof{ReadIndex: index}, nil
+	}
+	type answer struct {
+		index uint64
+		err   error
+	}
+	start := func(waitCtx context.Context, collect bool) <-chan answer {
+		ch := make(chan answer, 1)
+		go func() {
+			proof, err := reads.read(waitCtx, ctx, uid, collect, 100*time.Millisecond, fetch)
+			ch <- answer{proof.ReadIndex, err}
+		}()
+		return ch
+	}
+	first, second := start(firstCtx, true), start(ctx, true)
+	select {
+	case index := <-started:
+		if index != 1 {
+			t.Fatalf("首次读取的序号是 %d", index)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancelFirst()
+	if got := <-first; !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("应只取消第一个调用者: %+v", got)
+	}
+	// 这次发布在前一组已经发出后到达，必须直接执行新的读取。
+	late := start(ctx, false)
+	if got := <-late; got.err != nil || got.index != 2 {
+		t.Fatalf("后到请求拿到了早一组的读取: %+v", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("相邻请求未合并: reads=%d", calls.Load())
+	}
+	select {
+	case got := <-second:
+		t.Fatalf("仍在等待的请求不应被提前取消: %+v", got)
+	default:
+	}
+	release <- struct{}{}
+	if got := <-second; got.err != nil || got.index != 1 {
+		t.Fatalf("相邻请求未收到已核验结果: %+v", got)
 	}
 }
 

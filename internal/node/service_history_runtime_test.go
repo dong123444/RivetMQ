@@ -213,6 +213,7 @@ func appendSignedServiceHistory(t *testing.T, options Options, record meta.NodeR
 
 func readRestartPredecessor(t *testing.T, ctx context.Context, options Options, expected meta.ServiceClaim) ownedServiceClaim {
 	t.Helper()
+	started := time.Now()
 	runner, err := metaraft.Open(metaraft.Options{DataDir: filepath.Join(options.DataDir, "meta"), Identity: options.MetaIdentity(), BootstrapDigest: options.metaBootstrapDigest(), InitialCatalog: options.initialCatalog()})
 	if err != nil {
 		t.Fatal("打开真实历史 MetaRaft 失败", err)
@@ -227,9 +228,13 @@ func readRestartPredecessor(t *testing.T, ctx context.Context, options Options, 
 	for {
 		status := runner.Status()
 		if status.Fault != nil {
-			t.Fatal("历史重放失败", status.Fault.Cause)
+			t.Fatalf("历史重放失败: code=%s lastTrusted=%d applied=%d commit=%d elapsed=%s: %v",
+				status.Fault.Code, status.Fault.LastTrustedIndex, status.AppliedIndex, status.CommitIndex,
+				time.Since(started).Round(time.Millisecond), status.Fault.Cause)
 		}
 		if status.Leader && status.Ready && status.AppliedIndex >= expected.Position.Index+1 {
+			t.Logf("历史重放完成: serviceEpoch=%d applied=%d elapsed=%s",
+				expected.Instance.ServiceEpoch, status.AppliedIndex, time.Since(started).Round(time.Millisecond))
 			break
 		}
 		select {

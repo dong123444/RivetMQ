@@ -7,6 +7,7 @@ import (
 	"github.com/dong123444/RivetMQ/internal/auth"
 	"github.com/dong123444/RivetMQ/internal/dataquery"
 	"github.com/dong123444/RivetMQ/internal/logcodec"
+	"github.com/dong123444/RivetMQ/internal/queue"
 )
 
 // DataReadProof 绑定Data查询结果及产生该结果的副本状态。
@@ -40,7 +41,11 @@ func (r *Runner) ReadPartitionSummary(ctx context.Context, consistency dataquery
 	if lifecycle == 0 {
 		return DataReadProof{}, auth.ErrPermissionDenied
 	}
-	return r.readDataWithLifecycle(ctx, auth.Session{}, dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: consistency}, false, lifecycle)
+	proof, err := r.readDataWithLifecycle(ctx, auth.Session{}, dataquery.Query{Kind: dataquery.KindPartitionStatus, Consistency: consistency}, false, lifecycle)
+	// 队首位置供 Broker 内部观测使用，管理摘要只释放六态计数。
+	proof.Value.ReadyHead = queue.Position{}
+	proof.Value.ReadyHeadKnown = false
+	return proof, err
 }
 
 func (r *Runner) readDataWithLifecycle(ctx context.Context, session auth.Session, q dataquery.Query, authorized bool, lifecycle uint64) (DataReadProof, error) {

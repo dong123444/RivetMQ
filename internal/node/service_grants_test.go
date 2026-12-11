@@ -23,6 +23,30 @@ import (
 	"github.com/dong123444/RivetMQ/internal/storage"
 )
 
+func TestDataAuthorityInstallOnlyRetainsUnknownSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		pending bool
+	}{
+		{name: "本地明确拒绝", err: metaraft.ErrNotAdmitted},
+		{name: "固定对端明确拒绝", err: raftplane.ErrControlProposalNotAdmitted},
+		{name: "固定对端入场容量拒绝", err: raftplane.ErrHandlerCapacity},
+		{name: "发送状态不明", err: context.DeadlineExceeded, pending: true},
+		{name: "容量错误不覆盖无法确认的接纳结果", err: errors.Join(metaraft.ErrUnknown, raftplane.ErrHandlerCapacity), pending: true},
+		{name: "结果不确定优先", err: errors.Join(metaraft.ErrUnknown, metaraft.ErrNotAdmitted), pending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var command meta.Command
+			r := &Runtime{pendingDataAuthorityInstall: &command}
+			err := r.completeDataAuthorityInstall(command, meta.Result{}, tc.err)
+			if !errors.Is(err, tc.err) || errors.Is(err, metaraft.ErrUnknown) != tc.pending || (r.pendingDataAuthorityInstall != nil) != tc.pending || r.dataAuthorityInstalled.Load() {
+				t.Fatalf("安装状态未按接纳事实处理，pending=%v err=%v", r.pendingDataAuthorityInstall != nil, err)
+			}
+		})
+	}
+}
+
 func TestLocalServiceCapabilityInstallsMetaGrantAndObserves(t *testing.T) {
 	ctx, controller, subject, admin, input := ownDataGrantFixture(t)
 	granted, err := subject.requestServiceDataGrant(ctx, admin, input)

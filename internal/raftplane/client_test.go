@@ -15,11 +15,45 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
+func TestResponseErrorRecognizesOnlyExplicitControlProposalRejection(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+		want bool
+	}{
+		{http.StatusConflict, "control proposal not admitted\n", true},
+		{http.StatusConflict, "control request failed\n", false},
+		{http.StatusServiceUnavailable, "control proposal not admitted\n", false},
+	} {
+		err := responseError(&http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))})
+		if got := errors.Is(err, ErrControlProposalNotAdmitted); got != tc.want {
+			t.Fatalf("显式接纳状态不匹配: got=%v err=%v", got, err)
+		}
+	}
+}
+
 func TestResponseErrorPreservesHTTPStatusWithoutChangingDiagnosticText(t *testing.T) {
 	err := responseError(&http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("temporarily unavailable\n"))})
 	var status *HTTPError
 	if !errors.As(err, &status) || status.StatusCode != 503 || err.Error() != "RaftPlane HTTP 503: temporarily unavailable" {
 		t.Fatal("HTTP状态类型或既有诊断丢失", err)
+	}
+}
+
+func TestResponseErrorDistinguishesHandlerCapacityFromOtherUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+		busy bool
+	}{
+		{http.StatusServiceUnavailable, "handler capacity exceeded\n", true},
+		{http.StatusServiceUnavailable, "session unavailable\n", false},
+		{http.StatusForbidden, "handler capacity exceeded\n", false},
+	} {
+		err := responseError(&http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))})
+		if errors.Is(err, ErrHandlerCapacity) != tc.busy {
+			t.Errorf("处理容量分类错误: err=%v wantBusy=%v", err, tc.busy)
+		}
 	}
 }
 

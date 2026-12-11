@@ -180,5 +180,7 @@ type Value struct {
 	Action          *ActionSummary
 	Delivery        *DeliveryView
 	PartitionCounts PartitionCounts
+	ReadyHead       queue.Position `json:"-"`
+	ReadyHeadKnown  bool           `json:"-"`
 	Page            Page
 }

@@ -1172,7 +1172,7 @@ func newRouteTransitionDeliveryMode(t *testing.T, method string, readyDelay time
 	if err != nil || len(queueDescription.Partitions) != 1 || !queueDescription.Partitions[0].Ready || queueDescription.Partitions[0].LeaderNodeUID != integration.state.leader.nodeUID {
 		t.Fatalf("initial route is not the expected Ready old leader: ready=%v err=%v", len(queueDescription.Partitions) == 1 && queueDescription.Partitions[0].Ready, err)
 	}
-	delivery, empty, err := integration.client.Consumer().claimOne(ctx, queueDescription, queueDescription.Partitions[0])
+	delivery, empty, err := integration.client.Consumer().claimOne(ctx, queueDescription, queueDescription.Partitions[0], 1)
 	if err != nil || empty || delivery == nil {
 		t.Fatalf("initial real TLS Claim did not return a delivery: empty=%v err=%v", empty, err)
 	}

@@ -53,6 +53,7 @@ type Options struct {
 }
 type Status struct {
 	Enabled, Leader, Ready                                         bool
+	FollowingLeader                                                bool
 	QuorumKnown                                                    bool
 	ResourceBlocked                                                bool
 	RunID                                                          [16]byte
@@ -71,6 +72,7 @@ type Status struct {
 	P2PendingEntries, P2PendingBytes, Waiters                      uint64
 	ClaimActiveBytes                                               uint64
 	ApplyLagBytes, ApplyLagEntries, SnapshotIndex, SnapshotWorkers uint64
+	SnapshotMaintenanceStopped                                     bool
 	AdmissionRejectReason                                          AdmissionRejectReason
 	LastWALSync, LastBodyAppend, LastDBApply                       time.Duration
 }
@@ -90,6 +92,11 @@ var (
 	ErrUnknown             = errors.New("提议结果未知")
 	ErrTooManyClaimWaiters = errors.New("Claim 等待请求超过资源上限")
 	ErrClaimOverloaded     = errors.New("Claim 活动资源预算不足")
+	ErrClaimReaderBudget   = errors.Join(ErrClaimOverloaded, errors.New("Claim 读取槽位不足"))
+	ErrClaimBytesBudget    = errors.Join(ErrClaimOverloaded, errors.New("Claim 活动字节预算不足"))
+	ErrClaimAuthorityBytes = errors.Join(ErrClaimBytesBudget, errors.New("Claim 授权读取字节预算不足"))
+	ErrClaimCandidateBytes = errors.Join(ErrClaimBytesBudget, errors.New("Claim 候选读取字节预算不足"))
+	ErrClaimBodyBytes      = errors.Join(ErrClaimBytesBudget, errors.New("Claim 正文预留字节预算不足"))
 )
 
 type requestKind uint8
@@ -295,6 +302,12 @@ type Runner struct {
 	claimReservations                     map[queue.EntryID]logcodec.Origin
 	snapshotAnchor                        walpb.Snapshot
 	snapshotRebuildPending                bool
+	// snapshotRetiring限制每分区同一时间仅一个退休pass；snapshotRetireMu固定"retireMu→snapshotRootsMu"锁序。
+	snapshotRetiring atomic.Bool
+	snapshotRetireMu sync.Mutex
+	// snapshotRetireStop在遭遇未知/耐久错误时缓存原因并停用本分区维护（绝不Freeze/BlockGC/Runner.fail）。
+	snapshotRetireStopMu sync.Mutex
+	snapshotRetireStop   error
 }
 
 func openRunner(options Options) (*Runner, error) {
@@ -1878,9 +1891,11 @@ func (r *Runner) publish() {
 	s.LastBodyAppend = r.lastBody
 	s.ResourceBlocked = r.resourceBlocked
 	s.DataTarget = r.dataTarget
+	s.FollowingLeader = rs.RaftState == raft.StateFollower && rs.Lead != 0
 	term, _ := r.memory.Term(rs.Commit)
 	s.Ready = s.Enabled && s.Leader && r.timerReady && meta.GenesisPosition.Index > 0 && meta.AppliedIndex == rs.Commit && meta.AppliedIndex == r.runtime.progress.Load().index && term == rs.Term
 	s.Available, s.Leased, s.RetryPending, s.DLQ = counts.Available, counts.Leased, counts.RetryPending, counts.DLQ
+	s.SnapshotMaintenanceStopped = r.snapshotRetireStopped() != nil
 	s.Completed, s.Discarded = counts.Completed, counts.Discarded
 	s.Terminal = counts.Completed + counts.Discarded
 	r.published.Store(s)

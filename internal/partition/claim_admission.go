@@ -32,6 +32,7 @@ type claimPreparation struct {
 	deliveries  []claimDeliveryData
 	charge      uint64
 	bodiesReady bool
+	hadReserved bool
 	execution   queue.ServiceExecution
 	bodyFailure StorageFailure
 }
@@ -64,19 +65,21 @@ func (r *Runner) startClaimAdmissionIO(w *claimWaiter, phase claimReadPhase, pre
 		return err
 	}
 	if !r.options.ClaimBudget.acquireReader() {
-		return ErrClaimOverloaded
+		return ErrClaimReaderBudget
 	}
 	newPreparation := prepared == nil
 	if newPreparation {
-		charge := uint64(w.request.claimRequest.MaxResponseBytes())*3 + serviceQueryReadBytes
-		if phase == claimReadAuthority {
-			charge = serviceQueryReadBytes
-		}
-		if !r.options.ClaimBudget.acquireBytes(charge) {
+		if ok, active := r.options.ClaimBudget.acquireBytesInfo(serviceQueryReadBytes); !ok {
 			r.options.ClaimBudget.releaseReader()
-			return ErrClaimOverloaded
+			reject := &ClaimBytesReject{ActiveBytes: active, RequestBytes: serviceQueryReadBytes}
+			if phase == claimReadAuthority {
+				reject.err = ErrClaimAuthorityBytes
+			} else {
+				reject.err = ErrClaimCandidateBytes
+			}
+			return reject
 		}
-		prepared = &claimPreparation{charge: charge}
+		prepared = &claimPreparation{charge: serviceQueryReadBytes}
 	}
 	id, err := randomNonzeroReadID()
 	var operation *storage.DirectoryOperation
@@ -92,6 +95,7 @@ func (r *Runner) startClaimAdmissionIO(w *claimWaiter, phase claimReadPhase, pre
 	}
 	admission := &claimAdmissionIO{waiter: w, prepared: prepared, state: r.state, hook: r.options.Hook, phase: phase, limit: limit}
 	if phase == claimReadCandidates {
+		prepared.hadReserved = len(r.claimReservations) != 0
 		admission.reserved = make(map[queue.EntryID]struct{}, len(r.claimReservations))
 		for id := range r.claimReservations {
 			admission.reserved[id] = struct{}{}
@@ -275,6 +279,10 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 		}
 		return apicontract.ClaimOutcome{}, false, true, nil
 	}
+	if prepared == nil && status.Term == w.emptyAtTerm && status.Commit == w.emptyAtIndex && r.runtime.progress.Load().index == status.Commit {
+		// 同一任期与应用位点的空队列仍有效，等待新提交或本次请求到期。
+		return apicontract.ClaimOutcome{}, false, true, nil
+	}
 	last, err := r.memory.LastIndex()
 	if err != nil || last == math.MaxUint64 {
 		if err == nil {
@@ -290,6 +298,13 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 	limit := int(w.request.claimRequest.MaxMessages())
 	if uint64(limit) > availableSlots {
 		limit = int(availableSlots)
+	}
+	if prepared == nil && r.runtime.progress.Load().index == status.Commit {
+		meta, queueState, value, err := r.state.ReadCommittedPartitionStatus()
+		if err == nil && meta.AppliedIndex == status.Commit && value.PartitionCounts.Available == 0 {
+			// 空计数、队列状态和应用位点来自同一次提交；继续执行原有的生命周期与权限检查。
+			prepared = &claimPreparation{state: storage.ReplicaState{Meta: meta, Queue: queueState}}
+		}
 	}
 	if prepared == nil {
 		err := r.startClaimAdmissionIO(w, claimReadCandidates, nil, limit)
@@ -331,6 +346,10 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 	if len(candidates) == 0 {
 		if w.request.claimRequest.WaitTimeout() == 0 {
 			return apicontract.ClaimOutcome{Empty: true}, false, false, nil
+		}
+		// 读取时若跳过了在途保留项，保留释放后可能在同一位点变得可领。
+		if !prepared.hadReserved {
+			w.emptyAtTerm, w.emptyAtIndex = status.Term, stateMeta.AppliedIndex
 		}
 		return apicontract.ClaimOutcome{}, false, true, nil
 	}
@@ -374,6 +393,13 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 				return apicontract.ClaimOutcome{}, false, false, err
 			}
 		}
+		// 正文读取期间，Raft 下标可让响应多占至多 9 个 varint 字节和 1 个外层长度字节。
+		const maxIndexGrowthBytes = 10
+		bodyCharge := min(uint64(w.request.claimRequest.MaxResponseBytes()), uint64(responseBytes)+maxIndexGrowthBytes) * 3
+		if ok, active := r.options.ClaimBudget.acquireBytesInfo(bodyCharge); !ok {
+			return apicontract.ClaimOutcome{}, false, false, &ClaimBytesReject{err: ErrClaimBodyBytes, ActiveBytes: active, RequestBytes: bodyCharge}
+		}
+		prepared.charge += bodyCharge
 		prepared.candidates = candidates[:prefix]
 		err := r.startClaimAdmissionIO(w, claimReadBodies, prepared, 0)
 		return apicontract.ClaimOutcome{}, false, true, err
