@@ -182,17 +182,23 @@ func proposeReplicaReplacementRF3(t *testing.T, ctx context.Context, mesh *m2bMe
 	if err != nil {
 		t.Fatalf("真实 Meta RF3 授权提议失败: %v", err)
 	}
+	// 给异步传输留出投递时间，避免空转推进手动时钟导致多数派检查提前超时。
 	for {
 		select {
-		case outcome := <-proposal.Done:
+		case outcome, ok := <-proposal.Done:
+			if !ok {
+				t.Fatal("真实 Meta RF3 授权提议回执通道意外关闭")
+			}
 			if outcome.Err != nil {
 				t.Fatalf("真实 Meta RF3 授权提议未完成: %v", outcome.Err)
 			}
 			return outcome.Result
-		default:
-		}
-		if err := mesh.tickAndDeliver(ctx); err != nil {
-			t.Fatalf("推进真实 Meta RF3 授权提议失败: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("等待真实 Meta RF3 授权提议超时: %v", ctx.Err())
+		case <-time.After(time.Millisecond):
+			if err := mesh.tickAndDeliver(ctx); err != nil {
+				t.Fatalf("推进真实 Meta RF3 授权提议失败: %v", err)
+			}
 		}
 	}
 }
