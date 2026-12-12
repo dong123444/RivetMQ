@@ -738,7 +738,7 @@ func (s *StateStore) validateReadSnapshot(tx *bolt.Tx, header storedStateHeader,
 		}
 	}
 	if s.trustedStateTx.Load() != int64(tx.ID()) {
-		if err := validateLogicalMetaPosition(tx, header, logical, s.identity.InitialPeers); err != nil {
+		if err := validationProgress(nil).validateLogicalMetaPosition(tx, header, logical, s.identity.InitialPeers); err != nil {
 			return err
 		}
 	}
@@ -770,6 +770,33 @@ func (s *StateStore) trustCommit(tx *bolt.Tx) {
 
 // ValidateRecovery 在 WAL 恢复已提交前缀后独立逐游标验证完整派生状态。
 func (s *StateStore) ValidateRecovery() error {
+	return s.ValidateRecoveryWithProgress(nil)
+}
+
+// validationProgress 仅在当前只读事务中传递，不与其他读写事务共享。
+type validationProgress func()
+
+func (p validationProgress) completed() {
+	if p != nil {
+		p()
+	}
+}
+
+func (p validationProgress) forEach(bucket *bolt.Bucket, check func(k, v []byte) error) error {
+	if p == nil {
+		return bucket.ForEach(check)
+	}
+	return bucket.ForEach(func(k, v []byte) error {
+		if err := check(k, v); err != nil {
+			return err
+		}
+		p()
+		return nil
+	})
+}
+
+// ValidateRecoveryWithProgress 在同一快照下校验，完成记录后通知调用方，不会跳过任何历史。
+func (s *StateStore) ValidateRecoveryWithProgress(advance func()) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil || s.dbClosed {
@@ -781,7 +808,7 @@ func (s *StateStore) ValidateRecovery() error {
 		}
 		header, err := loadStoreHeader(tx)
 		if err == nil {
-			err = validateLogicalAndStore(header, tx, s.identity.InitialPeers)
+			err = validationProgress(advance).validateLogicalAndStore(header, tx, s.identity.InitialPeers)
 		}
 		if err != nil {
 			return stateFault(FaultCorrupt, err)
@@ -790,7 +817,7 @@ func (s *StateStore) ValidateRecovery() error {
 	}))
 }
 
-func validateLogicalMetaPosition(tx *bolt.Tx, header storedStateHeader, logical meta.StateMeta, initialPeers []Peer) error {
+func (p validationProgress) validateLogicalMetaPosition(tx *bolt.Tx, header storedStateHeader, logical meta.StateMeta, initialPeers []Peer) error {
 	if err := validateInitialCatalogState(tx, logical, initialPeers); err != nil {
 		return err
 	}
@@ -818,19 +845,19 @@ func validateLogicalMetaPosition(tx *bolt.Tx, header storedStateHeader, logical 
 	if logical.AppliedPosition.Index != header.AppliedIndex || logical.AppliedPosition.Ordinal != 0 {
 		return errors.New("logical 与 store applied 位置不一致")
 	}
-	if err := validateServiceLifecycleStorage(tx, logical); err != nil {
+	if err := p.validateServiceLifecycleStorage(tx, logical); err != nil {
 		return err
 	}
-	if err := validateSecurityStorage(tx, logical); err != nil {
+	if err := p.validateSecurityStorage(tx, logical); err != nil {
 		return err
 	}
 	if err := validateReplacementExecutionState(tx, logical); err != nil {
 		return err
 	}
-	if err := validateServiceRetirementProofHistory(tx, logical, initialPeers); err != nil {
+	if err := p.validateServiceRetirementProofHistory(tx, logical, initialPeers); err != nil {
 		return err
 	}
-	if err := validateServiceActiveIndex(tx, logical); err != nil {
+	if err := p.validateServiceActiveIndex(tx, logical); err != nil {
 		return err
 	}
 	if err := validateReplicaReplacementState(tx, logical, initialPeers); err != nil {
@@ -843,11 +870,15 @@ func validateLogicalMetaPosition(tx *bolt.Tx, header storedStateHeader, logical 
 }
 
 func validateLogicalAndStore(header storedStateHeader, tx *bolt.Tx, initialPeers []Peer) error {
+	return validationProgress(nil).validateLogicalAndStore(header, tx, initialPeers)
+}
+
+func (p validationProgress) validateLogicalAndStore(header storedStateHeader, tx *bolt.Tx, initialPeers []Peer) error {
 	logical, err := loadLogicalMeta(tx)
 	if err != nil {
 		return err
 	}
-	if err := validateLogicalMetaPosition(tx, header, logical, initialPeers); err != nil {
+	if err := p.validateLogicalMetaPosition(tx, header, logical, initialPeers); err != nil {
 		return err
 	}
 	if err := validateCreationState(tx, logical); err != nil {

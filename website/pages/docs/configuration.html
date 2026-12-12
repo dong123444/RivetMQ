@@ -5,6 +5,7 @@
 <pre><code class="language-text">cluster_uid
 node_uid
 meta_group_uid
+meta_capacity_multiplier
 meta_peers
 peers
 data_dir
@@ -41,6 +42,10 @@ key_file</code></pre>
 }</code></pre>
 <p>省略 <code>public</code> 时，节点不启用上述公共 listener。完整的 bootstrap 还需包含集群、节点身份、成员、数据目录与 PEM 路径。</p>
 
+<h2 id="meta-capacity">Meta 日志容量</h2>
+<p>可选字段 <code>meta_capacity_multiplier</code> 接受 1 至 4 的整数，省略时使用 1。默认允许 65,536 条元数据日志、64 MiB 逻辑日志、512 MiB 恢复数据、32 个 WAL 段和 1,024 个运行目录。倍率会同时放大这五项限制。日志条数、逻辑字节或运行目录数量达到约 80% 时，检查节点日志中的容量预警。</p>
+<p>先评估磁盘、内存与恢复耗时。在所有副本升级后，统一规划容量并逐个重启核实，在所有副本调整完成前保持在原上限内。超过旧上限后，旧版可能无法重开。扩容不会清理 Meta 历史，也不会提高任务队列容量。禁止手工删除 Meta WAL。</p>
+
 <h2 id="maintenance-options">快照维护和选举超时</h2>
 <p>以下片段放在 bootstrap 顶层。示例把维护周期设为 12 秒，后续快照间隔设为 2048 条已应用日志，选举参数沿用默认值。它展示单位和写法，请根据实际负载调整。</p>
 <pre><code class="language-json">{
@@ -52,7 +57,7 @@ key_file</code></pre>
   <dt><code>snapshot_maintenance_interval</code></dt>
   <dd>JSON 整数，单位为纳秒。小于或等于 0 时关闭自动维护。正值不足 1 秒时使用 12 秒。请勿写成字符串 <code>"12s"</code>。</dd>
   <dt><code>snapshot_maintenance_threshold</code></dt>
-  <dd>非负整数，0 关闭自动维护。必须同时提供正的周期和阈值。尚无快照时，应用位置超过 2048 后才有机会生成首份快照。之后比较当前应用位置与快照位置之差，达到阈值才有机会生成下一份。分区还需满足<a href="/docs/maintenance/#wal-and-snapshots">空闲与资源条件</a>。</dd>
+  <dd>非负整数，0 关闭自动维护。必须同时提供正的周期和阈值。尚无快照时，应用位置超过 2048 后才有机会生成首份快照。之后比较当前应用位置与快照位置之差，达到阈值才有机会生成下一份。持续写入时也可维护，分区还需满足<a href="/docs/maintenance/#wal-and-snapshots">副本进度与资源条件</a>。</dd>
   <dt><code>raft_election_tick</code></dt>
   <dd>同时作用于 Meta 和 Data。0 采用默认的 10 个 tick，显式设置范围为 3 至 200，每个 tick 为 100 毫秒。调大可能减少短暂抖动引起的选举，也会延长故障识别时间。实际选举耗时还受随机等待和集群状态影响。</dd>
 </dl>

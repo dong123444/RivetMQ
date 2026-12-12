@@ -151,7 +151,7 @@ func TestWALSnapshotOpenVerifiedGenerationAndPendingHighWater(t *testing.T) {
 
 func TestWALSnapshotOpenVerifiedGenerationFromNonzeroSequence(t *testing.T) {
 	oldSize := wal.SegmentSizeBytes
-	wal.SegmentSizeBytes = 512
+	wal.SegmentSizeBytes = 256
 	defer func() { wal.SegmentSizeBytes = oldSize }()
 	d, repo := snapshotRepositoryOpenTest(t, "D:")
 	f, _, m, _ := snapshotRepositoryCandidateTest(t, repo)
@@ -196,8 +196,8 @@ func TestWALSnapshotOpenVerifiedGenerationFromNonzeroSequence(t *testing.T) {
 			t.Error(e)
 		}
 	}()
-	for i := uint64(0); i < 4; i++ {
-		snapshotWALAppend(t, s, i*30+1, (i+1)*30)
+	for i := uint64(0); i < 8; i++ {
+		snapshotWALAppend(t, s, i*15+1, (i+1)*15)
 	}
 	marker := walpb.Snapshot{Index: 100, Term: 1, ConfState: &m.ConfState}
 	if err = s.SaveSnapshot(marker); err != nil {
@@ -214,11 +214,44 @@ func TestWALSnapshotOpenVerifiedGenerationFromNonzeroSequence(t *testing.T) {
 	if start < 1 {
 		t.Fatal("没有实际轮转前缀")
 	}
-	// 删除仅本测试新建的临时前缀，生产维护只释放锁。
-	for _, name := range names[:start] {
-		if err = os.Remove(filepath.Join(d.WALDir(), name)); err != nil {
-			t.Fatal(err)
+	// 真实冷开完整验证锚点。模拟只移除第一段即中断，保留的后缀必须独立可恢复。
+	store, _, err = OpenWAL(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = store.(*logStore)
+	prefix := ReleasedWALPrefix(s)
+	if start < 2 || prefix.directory == nil {
+		t.Fatalf("未形成可回收前缀: %v start=%d", names, start)
+	}
+	bad := prefix
+	bad.anchor.Index--
+	if err = bad.Reclaim(context.Background(), repo); !errors.Is(err, ErrSnapshotMissing) {
+		t.Fatalf("无匹配清单仍可裁剪: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err = prefix.Reclaim(ctx, repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消时不应开始删除: %v", err)
+	}
+	if now, e := walNames(d.WALDir()); e != nil || !reflect.DeepEqual(names, now) {
+		t.Fatalf("校验不通过误删日志: %v %v", now, e)
+	}
+	interrupted := errors.New("第一段已移除后中断")
+	err = prefix.reclaim(context.Background(), repo, func(path string) error {
+		if e := durableRemoveFile(path); e != nil {
+			return e
 		}
+		return interrupted
+	})
+	if !errors.Is(err, interrupted) || !errors.Is(err, ErrWALSnapshotUnknown) {
+		t.Fatalf("未保留回收中断原因: %v", err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rest, e := walNames(d.WALDir()); e != nil || !reflect.DeepEqual(rest, names[1:]) {
+		t.Fatalf("回收未严格限制在连续前缀: %v %v", rest, e)
 	}
 	store, recovered, err := OpenWAL(d, nil)
 	if err != nil {
@@ -230,6 +263,25 @@ func TestWALSnapshotOpenVerifiedGenerationFromNonzeroSequence(t *testing.T) {
 	}
 	if err = s.ReleaseLockTo(100); err != nil {
 		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err = ReleasedWALPrefix(s).Reclaim(context.Background(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rest, e := walNames(d.WALDir()); e != nil || !reflect.DeepEqual(rest, names[start-1:]) {
+		t.Fatalf("未保留起始段及前一段: %v %v", rest, e)
+	}
+	store, reopened, err := OpenWAL(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = store.(*logStore)
+	if !reflect.DeepEqual(recovered, reopened) {
+		t.Fatal("续办回收后提交位置、快照或后缀变化")
 	}
 }
 

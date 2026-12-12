@@ -3,8 +3,10 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -422,4 +424,218 @@ func snapshotTestPathExists(t *testing.T, path string) bool {
 		t.Fatal(err)
 	}
 	return exists
+}
+
+func TestSnapshotRetirementResumeAfterProcessExit(t *testing.T) {
+	const child = "RIVETMQ_TEST_RETIREMENT_CRASH"
+	const crashExit = 79
+	ctx := context.Background()
+	if root := os.Getenv(child); root != "" {
+		d, err := OpenDirectory(root, validIdentity())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := OpenSnapshotRepository(d, DefaultSnapshotRepositoryLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates, err := r.Candidates(ctx)
+		if err != nil || len(candidates) != 2 {
+			t.Fatal("子进程未见两个存活代", err)
+		}
+		var old SnapshotManifest
+		for _, c := range candidates {
+			m, err := DecodeSnapshotManifest(c.Manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if old.Index == 0 || m.Index < old.Index {
+				old = m
+			}
+		}
+		// 沿真实管线耐久改名，第一次删除前强制退出，不执行任何延迟关闭。
+		ops := defaultSnapshotRetirementOps(r)
+		ops.remove = func(string) error {
+			os.Exit(crashExit)
+			return nil
+		}
+		t.Fatal(r.retireGenerationFiles(ctx, ops, old, testManifestPath(r, old), testRetiredManifestPath(r, old), true, false))
+	}
+
+	r, old, current := freshRetirementGenerations(t)
+	root := r.directory.root
+	if err := r.directory.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSnapshotRetirementResumeAfterProcessExit$")
+	cmd.Env = append(os.Environ(), child+"="+root)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
+		t.Fatalf("子进程未在改名后退出: %v %s", err, output)
+	}
+	d, err := OpenDirectory(root, validIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	limits := DefaultSnapshotRepositoryLimits()
+	limits.MaxGenerations = 2
+	r, err = OpenSnapshotRepository(d, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, marker := r.StatePath(old.Generation), testRetiredManifestPath(r, old)
+	if !snapshotTestPathExists(t, state) || !snapshotTestPathExists(t, marker) || snapshotTestPathExists(t, testManifestPath(r, old)) {
+		t.Fatal("重开后未保留退役提交点和旧状态")
+	}
+	if err := r.validateAdditionalGenerationBudget(ctx); !errors.Is(err, ErrSnapshotRepositoryLimit) {
+		t.Fatal("遗留状态未占满预算", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := r.ResumeRetirements(ctx, snapshotMarker(current)); err != nil {
+			t.Fatal(err)
+		}
+		if snapshotTestPathExists(t, state) || snapshotTestPathExists(t, marker) {
+			t.Fatal("重放未清理旧状态与退役标记")
+		}
+		if err := r.validateAdditionalGenerationBudget(ctx); err != nil {
+			t.Fatal("代数预算未恢复", err)
+		}
+		if _, err := r.ReadGeneration(ctx, current); err != nil {
+			t.Fatal("锚点或共享正文受损", err)
+		}
+	}
+}
+
+func TestSnapshotRetirementResumeProtectsReadersAndEvidence(t *testing.T) {
+	r, old, current := freshRetirementGenerations(t)
+	ctx := context.Background()
+	anchor := snapshotMarker(current)
+	reader, err := r.OpenExport(ctx, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := testRetiredManifestPath(r, old)
+	if err := r.durableRetireManifest(ctx, testManifestPath(r, old), marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResumeRetirements(ctx, anchor); !errors.Is(err, ErrBodyCatalogHeld) {
+		t.Fatal("未保护已打开的快照导出", err)
+	}
+	if _, err := reader.ReadAt(ctx, SnapshotFileID{Kind: SnapshotFileState, ID: old.Generation}, make([]byte, 8), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResumeRetirements(ctx, walpb.Snapshot{}); !errors.Is(err, ErrSnapshotRetirementArgument) {
+		t.Fatal("接受了零锚点", err)
+	}
+	missing := anchor
+	missing.Index++
+	if err := r.ResumeRetirements(ctx, missing); !errors.Is(err, ErrSnapshotMissing) {
+		t.Fatal("接受了缺失的锚点", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := r.ResumeRetirements(canceled, anchor); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	state := r.StatePath(old.Generation)
+	for _, path := range []string{marker, state, r.StatePath(current.Generation), r.BodyPath(current.Bodies[0].SegmentID)} {
+		data := bodyGCFileBytes(t, path)
+		bad := bytes.Clone(data)
+		bad[len(bad)-1] ^= 1
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ResumeRetirements(ctx, anchor); err == nil {
+			t.Fatal("内容损坏仍清理", path)
+		}
+		if !bytes.Equal(bodyGCFileBytes(t, path), bad) || !snapshotTestPathExists(t, state) || !snapshotTestPathExists(t, marker) {
+			t.Fatal("内容损坏时改变证据", path)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 即使重新编码通过校验，也不能让旧标记指向存活代的状态。
+	alias := old
+	alias.Generation, alias.State = current.Generation, current.State
+	data, err := EncodeSnapshotManifest(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResumeRetirements(ctx, anchor); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatal("未拒绝代际冲突", err)
+	}
+	if _, err := r.ReadGeneration(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotRetirementResumeAfterStateRemoval(t *testing.T) {
+	r, old, current := freshRetirementGenerations(t)
+	ctx := context.Background()
+	addSegment := func(id [16]byte) SnapshotBody {
+		data := append(makeBodyHeader(old.Scope.PartitionUID, id), bodyVerifyRecord(1, 0, []byte("旧正文"))...)
+		if err := os.WriteFile(r.BodyPath(id), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return SnapshotBody{SegmentID: id, Size: uint64(len(data)), Checksum: sha256.Sum256(data)}
+	}
+	private := addSegment([16]byte{0x21})
+	unrelated := addSegment([16]byte{0x22})
+	old.Bodies = append(old.Bodies, private)
+	data, err := EncodeSnapshotManifest(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := testRetiredManifestPath(r, old)
+	if err := os.WriteFile(marker, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 存活键与退役键并存时不得继续，哪怕两个清单都能通过各自的内容校验。
+	if err := r.ResumeRetirements(ctx, snapshotMarker(current)); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatal("未拒绝存活同键", err)
+	}
+	for _, path := range []string{testManifestPath(r, old), r.StatePath(old.Generation)} {
+		if err := durableRemoveFile(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 状态已删，不能再靠旧状态验证正文。正文自身合法但与旧标记不符时必须保留。
+	privatePath := r.BodyPath(private.SegmentID)
+	before := bodyGCFileBytes(t, privatePath)
+	replaced := append(makeBodyHeader(old.Scope.PartitionUID, private.SegmentID), bodyVerifyRecord(1, 0, []byte("新正文"))...)
+	if err := os.WriteFile(privatePath, replaced, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResumeRetirements(ctx, snapshotMarker(current)); !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatal("未拒绝替换过的合法段", err)
+	}
+	if !snapshotTestPathExists(t, marker) || !bytes.Equal(bodyGCFileBytes(t, privatePath), replaced) {
+		t.Fatal("正文不匹配时改变证据")
+	}
+	if err := os.WriteFile(privatePath, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ResumeRetirements(ctx, snapshotMarker(current)); err != nil {
+		t.Fatal(err)
+	}
+	if snapshotTestPathExists(t, marker) || snapshotTestPathExists(t, r.BodyPath(private.SegmentID)) ||
+		!snapshotTestPathExists(t, r.BodyPath(unrelated.SegmentID)) {
+		t.Fatal("未精确回收已退役的私有段")
+	}
+	if _, err := r.ReadGeneration(ctx, current); err != nil {
+		t.Fatal("共享正文受损", err)
+	}
 }

@@ -1,4 +1,4 @@
-# RivetMQ 2.2
+# RivetMQ 2.3
 
 **官网** [https://mingxiangji.cn/](https://mingxiangji.cn/)
 
@@ -10,7 +10,7 @@ RivetMQ 由个人开发维护。项目服务器资源有限，请在自己的电
 
 ## 在本机跑通一条任务
 
-[下载 2.2 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.2.zip) 并解压，或运行 `git clone -b V2.2 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证两笔订单的 Webhook 投递。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。若 WSL2 的 `/tmp` 为 tmpfs，先按[环境准备](https://mingxiangji.cn/quickstart/#prerequisites)设置 `TMPDIR`。
+[下载 2.3 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.3.zip) 并解压，或运行 `git clone -b V2.3 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证两笔订单的 Webhook 投递。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。若 WSL2 的 `/tmp` 为 tmpfs，先按[环境准备](https://mingxiangji.cn/quickstart/#prerequisites)设置 `TMPDIR`。
 
 ```sh
 go test -mod=readonly -count=1 -v -run '^TestOrderWebhook$' ./internal/node
@@ -29,10 +29,10 @@ order-1043-webhook LookupMessageIDs=1 GetTask=DLQ deliveries=2
 
 向集群管理员获取集群 ID、可达的 Client 和 Admin TLS 地址、CA 证书、测试队列的 UID 及 API Key。下面的示例需要 `cluster.inspect`、目标队列的 `queue.inspect`、`queue.publish` 和 `queue.consume` 权限。
 
-在应用的 Go 模块中安装与 RivetMQ 2.2 对应的 SDK。
+在应用的 Go 模块中安装与 RivetMQ 2.3 对应的 SDK。
 
 ```sh
-go get github.com/dong123444/RivetMQ/client@V2.2
+go get github.com/dong123444/RivetMQ/client@V2.3
 ```
 
 用 `client.New` 配置 TLS、API Key、连接地址和请求期限。导入 `context`、`fmt` 和 SDK 包，将下面的代码放在返回 `error` 的函数中，使用已初始化的 `sdk` 和应用的 `ctx`。 [完整连接配置](docs/public-api.md)
@@ -96,6 +96,14 @@ go build -mod=readonly -p 1 -o .temp/bin/rivetmq-node.exe ./cmd/rivetmq-node
 1. 首次启动时可执行 `rivetmq-node -bootstrap ./bootstrap.json -bootstrap-security ./bootstrap-security.json`。安全初始化文件保存首个管理员的凭据摘要和角色，Linux 上只允许文件所有者读取。节点在 Meta Leader 就绪后提交初始化。 [命令实现](cmd/rivetmq-node/main.go) · [初始化文件格式](cmd/rivetmq-node/bootstrap_security.go)
 2. 使用管理员 API Key 调用 `Admin.CreateQueue`。通过 `Admin.DescribeQueue` 确认目标分区的 `Ready` 为 `true`。 [管理接口](docs/public-api.md)
 3. 为应用创建限权角色和 API Key，按「接入已有集群」的示例发布并消费第一条任务。 [角色与凭据](docs/public-api.md)
+
+### 升级与容错
+
+2.3 修正了 Meta 恢复校验持续推进时的误超时。启用自动维护后，持续写入的分区也能尝试构建快照。重启时可续办中断的快照退役。节点校验恢复锚点后，每次最多清理 4 个已解锁的旧分区 WAL 段，保留锚点起始段及其前一段。
+
+每个分区的租约和重试各有 4096 个计时槽。超出重试窗口的任务可能延后。**与 2.2 混跑期间或降级让旧版接任 Leader 前，每个分区的在租和等待重试任务合计须不超过 4096**。详见[升级与回退](https://mingxiangji.cn/docs/maintenance/#upgrade-and-rollback)。
+
+同一台主机上的三个副本会随主机一起失效。部署前分别检查 Meta 和每个 Data 分区的多数派，保留可恢复的异机备份。已有 RF3 分区支持逐个替换 Data 副本，Meta 初始成员固定。[检查单机风险](https://mingxiangji.cn/docs/maintenance/#host-risk) · [分机迁移](https://mingxiangji.cn/docs/clustering/#move-hosts)
 
 ## 核心能力
 

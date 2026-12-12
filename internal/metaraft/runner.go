@@ -920,6 +920,21 @@ func (r *Runner) readyWithinLogLimits(incoming []raftpb.Entry) bool {
 	if cut-first+uint64(len(incoming)) > uint64(limits.MaxLogEntries) {
 		return false
 	}
+	// 正常追加沿用已同步的 WAL 计量，避免每次提议拷贝并遍历完整日志。
+	if usage, ok := r.wal.(interface{ LogUsage() (int, int64) }); ok && first == 1 && cut == last+1 {
+		n, used := usage.LogUsage()
+		if uint64(n) != last || used < 0 || used > limits.MaxLogBytes {
+			return false
+		}
+		remaining := limits.MaxLogBytes - used
+		for _, entry := range incoming {
+			remaining -= metastore.LogEntryBytes(entry)
+			if remaining < 0 {
+				return false
+			}
+		}
+		return true
+	}
 	var prefix []raftpb.Entry
 	if cut > first {
 		prefix, err = r.memory.Entries(first, cut, math.MaxUint64)
@@ -1041,7 +1056,7 @@ func (r *Runner) applyCommitted(e raftpb.Entry) error {
 		r.confState = cloneMetaConfState(*conf)
 	}
 	if r.recoveryCommit != 0 && e.Index == r.recoveryCommit {
-		if err := r.guardCall(metastore.FaultCorrupt, "validate_recovery", r.store.ValidateRecovery); err != nil {
+		if err := r.guardProgress(metastore.FaultApply, "validate_recovery", r.store.ValidateRecoveryWithProgress); err != nil {
 			return err
 		}
 		r.recoveryCommit = 0

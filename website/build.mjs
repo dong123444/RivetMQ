@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const output = path.resolve(directory, "../.temp/rivetmq-site");
-const version = "2.2";
+const version = "2.3";
 const site = [
   ["/", "首页", "面向 Go 后端的分布式任务队列。用 Go Worker 处理 Webhook，失败时按策略重试，保留期内可查单条任务状态。"],
   ["/quickstart/", "快速开始", "在本机投递两笔订单的 Webhook。一笔重试成功，另一笔进入死信。"],

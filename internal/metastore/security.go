@@ -192,6 +192,10 @@ func readRoles(tx *bolt.Tx) ([]meta.RoleRecord, error) {
 }
 
 func validateSecurityStorage(tx *bolt.Tx, logical meta.StateMeta) error {
+	return validationProgress(nil).validateSecurityStorage(tx, logical)
+}
+
+func (p validationProgress) validateSecurityStorage(tx *bolt.Tx, logical meta.StateMeta) error {
 	var sec meta.SecurityState
 	found, err := readStateValue(tx.Bucket(bucketSecurity), stateHeaderKey, &sec)
 	if err != nil {
@@ -244,6 +248,7 @@ func validateSecurityStorage(tx *bolt.Tx, logical meta.StateMeta) error {
 		count = n
 		last = e
 		epochsByNumber[n] = e
+		p.completed()
 	}
 	if sec.Initialized {
 		if count != sec.Epoch || last.Digest != sec.Digest {
@@ -265,7 +270,7 @@ func validateSecurityStorage(tx *bolt.Tx, logical meta.StateMeta) error {
 		return errors.New("未初始化 Security 存在派生记录")
 	}
 	services := tx.Bucket(bucketServices)
-	if err := services.ForEach(func(key, raw []byte) error {
+	if err := p.forEach(services, func(key, raw []byte) error {
 		var s meta.ServiceInstanceRecord
 		if len(raw) > 1<<20 || decodeState(raw, &s) != nil || s.Validate() != nil || !bytes.Equal(key, serviceKey(s.ID)) || s.ClusterUID != logical.ClusterUID || s.RegisteredPosition.Index > logical.AppliedPosition.Index {
 			return errors.New("Service cluster 或注册位置无效")

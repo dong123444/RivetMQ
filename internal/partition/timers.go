@@ -1,6 +1,7 @@
 package partition
 
 import (
+	"container/heap"
 	"crypto/rand"
 	"errors"
 	"math"
@@ -15,20 +16,142 @@ import (
 
 const maxTimerEntries = 4096
 
-var errTimerCapacity = errors.New("lease/retry timer容量超过4096")
+var errTimerCapacity = errors.New("租约计时器容量超过4096")
 
-type activeTimer struct {
-	kind            queue.TimerKind
-	id              queue.EntryID
-	generation      uint64
-	token           queue.TokenHash
-	revision        uint64
-	retryGeneration uint64
-	policy          queue.TaskPolicySnapshot
-	deliveryCount   uint32
-	started         time.Duration
-	duration        time.Duration
-	command         *queue.Command
+type leaseTimer struct {
+	generation uint64
+	token      queue.TokenHash
+	revision   uint64
+	started    time.Duration
+	duration   time.Duration
+	command    *queue.Command
+}
+
+// 重试索引是权威来源。窗口的一半保留给按位置轮转的任务，保证持续有
+// 短退避到达时长退避也能走完。另一半允许更早到期的任务替换最晚项。
+type retryWindow struct {
+	timers         map[queue.EntryID]*retryTimer
+	replaceable    retryHeap
+	before         queue.EntryID
+	priorityBefore queue.EntryID
+	overflow       bool
+}
+
+type retryTimer struct {
+	effect   queue.TimerEffect
+	deadline uint64
+	index    int // -1 表示本轮受保护
+}
+
+type retryHeap []*retryTimer
+
+func (h retryHeap) Len() int { return len(h) }
+func (h retryHeap) Less(i, j int) bool {
+	if h[i].deadline != h[j].deadline {
+		return h[i].deadline > h[j].deadline
+	}
+	return entryIDLess(h[j].effect.EntryID, h[i].effect.EntryID)
+}
+func (h retryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *retryHeap) Push(x any) {
+	timer := x.(*retryTimer)
+	timer.index = len(*h)
+	*h = append(*h, timer)
+}
+func (h *retryHeap) Pop() any {
+	n := len(*h) - 1
+	timer := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return timer
+}
+
+func (w *retryWindow) remove(t *retryTimer) {
+	if t.index >= 0 {
+		heap.Remove(&w.replaceable, t.index)
+	}
+	delete(w.timers, t.effect.EntryID)
+}
+
+func (w *retryWindow) hasProtectedSlot() bool {
+	return len(w.timers)-len(w.replaceable) < maxTimerEntries/2
+}
+
+func (w *retryWindow) start(effect queue.TimerEffect, now time.Duration, fromIndex bool) {
+	if w.timers == nil {
+		w.timers = make(map[queue.EntryID]*retryTimer)
+	}
+	if old := w.timers[effect.EntryID]; old != nil {
+		w.remove(old)
+	}
+	// 两个非负 Duration 的和用 uint64 表示，避免极长退避发生有符号溢出。
+	deadline := uint64(now) + uint64(effect.Duration)
+	protected := w.hasProtectedSlot() && (fromIndex || !w.overflow)
+	if !protected && len(w.replaceable) == maxTimerEntries/2 {
+		w.overflow = true
+		last := w.replaceable[0]
+		if deadline >= last.deadline {
+			return
+		}
+		w.remove(last)
+	}
+	timer := &retryTimer{effect: effect, deadline: deadline, index: -1}
+	w.timers[effect.EntryID] = timer
+	if !protected {
+		heap.Push(&w.replaceable, timer)
+	}
+}
+
+// 每轮至多查一页，倒序扫描避免游标永远追赶新增条目。窗口外没有
+// 可证明的本地起点，补入后重新等待完整退避，不借用旧代次的时间。
+func (w *retryWindow) refill(store *storage.StateStore, now time.Duration) error {
+	if !w.overflow || len(w.timers) == maxTimerEntries {
+		return nil
+	}
+	_, counts, err := store.CommittedView()
+	if err != nil {
+		return err
+	}
+	if counts.RetryPending <= uint64(len(w.timers)) {
+		w.overflow, w.before, w.priorityBefore = false, queue.EntryID{}, queue.EntryID{}
+		return nil
+	}
+	// 优先窗口的补入不能推进受保护窗口的游标，否则同一任务可能反复
+	// 被换出而错过轮转。已在计时的任务提升到受保护窗口时保留截止时间。
+	protect := w.hasProtectedSlot()
+	cursor := &w.priorityBefore
+	if protect {
+		cursor = &w.before
+	}
+	page, more, err := store.RetryWindow(*cursor, 128)
+	if err != nil {
+		return err
+	}
+	for i, effect := range page {
+		*cursor = effect.EntryID
+		if timer := w.timers[effect.EntryID]; timer == nil {
+			w.start(effect, now, true)
+		} else if protect && timer.index >= 0 {
+			heap.Remove(&w.replaceable, timer.index)
+			timer.index = -1
+		}
+		if i+1 == len(page) && !more {
+			*cursor = queue.EntryID{}
+		}
+		if len(w.timers) == maxTimerEntries || protect && !w.hasProtectedSlot() {
+			break
+		}
+	}
+	if len(page) == 0 {
+		*cursor = queue.EntryID{}
+	}
+	if counts.RetryPending == uint64(len(w.timers)) {
+		w.overflow, w.before, w.priorityBefore = false, queue.EntryID{}, queue.EntryID{}
+	}
+	return nil
 }
 
 type timerEngine struct {
@@ -36,7 +159,8 @@ type timerEngine struct {
 	scope              logcodec.Scope
 	term, session      uint64
 	store              *storage.StateStore
-	active             map[queue.EntryID]activeTimer
+	active             map[queue.EntryID]leaseTimer
+	retries            retryWindow
 	cooldowns          map[queue.WaitKey]queue.WaitRequirement
 	cooldownObserver   *queue.WaitObserver
 	retentionObservers map[queue.RetentionKind]*queue.WaitObserver
@@ -55,7 +179,7 @@ type retentionTimerSnapshot struct {
 }
 
 func newTimerEngine(clock MonoClock, scope logcodec.Scope) *timerEngine {
-	return &timerEngine{clock: clock, scope: scope, active: make(map[queue.EntryID]activeTimer), cooldowns: make(map[queue.WaitKey]queue.WaitRequirement), retentionObservers: make(map[queue.RetentionKind]*queue.WaitObserver)}
+	return &timerEngine{clock: clock, scope: scope, active: make(map[queue.EntryID]leaseTimer), cooldowns: make(map[queue.WaitKey]queue.WaitRequirement), retentionObservers: make(map[queue.RetentionKind]*queue.WaitObserver)}
 }
 
 // rebuild 丢弃旧运行的本地等待状态，并从当前单调时钟重新开始完整周期。
@@ -66,7 +190,12 @@ func (e *timerEngine) rebuild(term, session uint64, store *storage.StateStore) e
 	if e.term != 0 && (term < e.term || session <= e.session) {
 		return errors.New("timer term/session 必须前进")
 	}
-	active := make(map[queue.EntryID]activeTimer)
+	active := make(map[queue.EntryID]leaseTimer)
+	var retries retryWindow
+	started := e.clock.Now()
+	if started < 0 {
+		return errors.New("timer单调时钟不能为负数")
+	}
 	cooldownWaits := make([]queue.WaitRequirement, 0)
 	_, counts, err := store.CommittedView()
 	if err != nil {
@@ -76,9 +205,9 @@ func (e *timerEngine) rebuild(term, session uint64, store *storage.StateStore) e
 		if err := store.VisitTasks(func(task queue.TaskRecord, _ storage.BodyRef) error {
 			switch task.State {
 			case queue.StateLeased:
-				active[task.ID] = activeTimer{kind: queue.TimerStartLease, id: task.ID, generation: task.Generation, token: task.ActiveTokenHash, revision: task.LeaseRevision, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.LeaseDuration}
+				active[task.ID] = leaseTimer{generation: task.Generation, token: task.ActiveTokenHash, revision: task.LeaseRevision, started: e.clock.Now(), duration: task.LeaseDuration}
 			case queue.StateRetryPending:
-				active[task.ID] = activeTimer{kind: queue.TimerStartRetry, id: task.ID, generation: task.Generation, retryGeneration: task.RetryGeneration, policy: task.Policy, deliveryCount: task.DeliveryCount, started: e.clock.Now(), duration: task.RetryDelay}
+				retries.start(queue.TimerEffect{Kind: queue.TimerStartRetry, EntryID: task.ID, Generation: task.Generation, RetryGeneration: task.RetryGeneration, Duration: task.RetryDelay}, started, true)
 			case queue.StateDLQ:
 				if !task.RedriveEligible && len(cooldownWaits) < maxTimerEntries {
 					key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: task.ID, Generation: task.Generation, OriginPosition: task.DLQPosition}
@@ -160,6 +289,7 @@ func (e *timerEngine) rebuild(term, session uint64, store *storage.StateStore) e
 	}
 	e.term, e.session, e.store = term, session, store
 	e.active, e.cooldowns = active, cooldowns
+	e.retries = retries
 	e.cooldownObserver, e.retentionObservers = cooldownObserver, observers
 	e.cooldownScanKnown, e.cooldownScanStore = false, nil
 	e.retentionSnapshot = nil
@@ -171,7 +301,7 @@ func (e *timerEngine) apply(effects queue.Effects) error {
 	if e == nil || e.term == 0 || e.session == 0 {
 		return errors.New("timer尚未重建")
 	}
-	active := make(map[queue.EntryID]activeTimer, len(e.active))
+	active := make(map[queue.EntryID]leaseTimer, len(e.active))
 	for id, timer := range e.active {
 		active[id] = timer
 	}
@@ -187,35 +317,28 @@ func (e *timerEngine) apply(effects queue.Effects) error {
 		if effect.EntryID.PartitionUID != e.scope.PartitionUID {
 			return errors.New("timer effect越过partition作用域")
 		}
+		if err := validateTimerEffect(effect); err != nil {
+			return err
+		}
 		switch effect.Kind {
-		case queue.TimerStartLease, queue.TimerStartRetry:
-			if err := validateTimerEffect(effect); err != nil {
-				return err
-			}
+		case queue.TimerStartRetry, queue.TimerCancelRetry:
+			continue
+		case queue.TimerStartLease:
 			if _, exists := active[effect.EntryID]; !exists && len(active) >= maxTimerEntries {
 				return errTimerCapacity
 			}
-			timer := activeTimer{kind: effect.Kind, id: effect.EntryID, generation: effect.Generation, token: effect.TokenHash, revision: effect.LeaseRevision, retryGeneration: effect.RetryGeneration, started: now, duration: effect.Duration}
+			timer := leaseTimer{generation: effect.Generation, token: effect.TokenHash, revision: effect.LeaseRevision, started: now, duration: effect.Duration}
 			active[effect.EntryID] = timer
-		case queue.TimerCancelLease, queue.TimerCancelRetry:
-			if err := validateTimerEffect(effect); err != nil {
-				return err
-			}
-			if timer, exists := active[effect.EntryID]; exists && timerMatchesCancel(timer, effect) {
+		case queue.TimerCancelLease:
+			if timer, exists := active[effect.EntryID]; exists && timer.generation == effect.Generation && timer.token == effect.TokenHash && timer.revision == effect.LeaseRevision {
 				delete(active, effect.EntryID)
 			}
 		case queue.TimerStartRedriveCooldown:
-			if err := validateTimerEffect(effect); err != nil {
-				return err
-			}
 			key := queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: effect.EntryID, Generation: effect.Generation, OriginPosition: effect.OriginPosition}
 			if _, exists := cooldowns[key]; exists || len(cooldowns) < maxTimerEntries {
 				cooldowns[key] = queue.WaitRequirement{Key: key, Duration: effect.Duration}
 			}
 		case queue.TimerCancelRedriveCooldown:
-			if err := validateTimerEffect(effect); err != nil {
-				return err
-			}
 			delete(cooldowns, queue.WaitKey{Kind: queue.WaitRedriveCooldown, EntryID: effect.EntryID, Generation: effect.Generation, OriginPosition: effect.OriginPosition})
 		default:
 			return errors.New("未知timer effect")
@@ -227,6 +350,17 @@ func (e *timerEngine) apply(effects queue.Effects) error {
 	}
 	if _, err := e.cooldownObserver.Observe(now, waits); err != nil {
 		return err
+	}
+	for _, effect := range effects.Timers {
+		switch effect.Kind {
+		case queue.TimerStartRetry:
+			e.retries.start(effect, now, false)
+		case queue.TimerCancelRetry:
+			timer := e.retries.timers[effect.EntryID]
+			if timer != nil && timer.effect.Generation == effect.Generation && timer.effect.RetryGeneration == effect.RetryGeneration {
+				e.retries.remove(timer)
+			}
+		}
 	}
 	e.active, e.cooldowns = active, cooldowns
 	return nil
@@ -261,21 +395,18 @@ func validateTimerEffect(effect queue.TimerEffect) error {
 	return nil
 }
 
-func timerMatchesCancel(timer activeTimer, effect queue.TimerEffect) bool {
-	if timer.generation != effect.Generation {
-		return false
+func (e *timerEngine) leaseCount() uint64 {
+	if e == nil {
+		return 0
 	}
-	if effect.Kind == queue.TimerCancelLease {
-		return timer.kind == queue.TimerStartLease && timer.token == effect.TokenHash && timer.revision == effect.LeaseRevision
-	}
-	return timer.kind == queue.TimerStartRetry && timer.retryGeneration == effect.RetryGeneration
+	return uint64(len(e.active))
 }
 
 func (e *timerEngine) count() uint64 {
 	if e == nil {
 		return 0
 	}
-	return uint64(len(e.active))
+	return uint64(len(e.active) + len(e.retries.timers))
 }
 
 // due 只构造候选命令，不修改队列事实；未被提交效果替换的到期命令会稳定重复返回。
@@ -287,61 +418,62 @@ func (e *timerEngine) due(term, session uint64) ([]queue.Command, error) {
 	if now < 0 {
 		return nil, errors.New("timer单调时钟不能为负数")
 	}
+	if err := e.retries.refill(e.store, now); err != nil {
+		return nil, err
+	}
 	commands := make([]queue.Command, 0)
-	ids := make([]queue.EntryID, 0, len(e.active))
-	for id := range e.active {
-		ids = append(ids, id)
+	ids := make([]queue.EntryID, 0)
+	for id, timer := range e.active {
+		if now >= timer.started && now-timer.started >= timer.duration {
+			ids = append(ids, id)
+		}
+	}
+	for id, timer := range e.retries.timers {
+		if uint64(now) >= timer.deadline {
+			ids = append(ids, id)
+		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return entryIDLess(ids[i], ids[j]) })
 	for _, id := range ids {
-		timer := e.active[id]
-		if now < timer.started || now-timer.started < timer.duration {
-			continue
-		}
-		base := queue.Command{QueueUID: e.scope.QueueUID, PartitionUID: e.scope.PartitionUID, EntryID: id, Generation: timer.generation}
-		switch timer.kind {
-		case queue.TimerStartLease:
-			if timer.command == nil {
-				var current queue.TaskRecord
-				found := false
-				if err := e.store.Read(func(view queue.ReadView) error { current, found = view.Task(id); return nil }); err != nil {
-					return nil, err
-				}
-				if !found || current.State != queue.StateLeased || current.Generation != timer.generation || !current.HasActiveToken || current.ActiveTokenHash != timer.token || current.LeaseRevision != timer.revision {
-					continue
-				}
-				input := &queue.ExpireInput{TokenHash: timer.token, ExpectedRevision: timer.revision}
-				if current.DeliveryCount < current.Policy.MaxDeliveryAttempts {
-					delay, err := randomRetryDelay(current.Policy, current.DeliveryCount)
-					if err != nil {
-						return nil, err
-					}
-					input.RetryDelay = delay
-					input.NextRetryGeneration = current.RetryGeneration + 1
-					if input.NextRetryGeneration == 0 {
-						return nil, errors.New("retry generation溢出")
-					}
-				}
-				timer.command = &queue.Command{Kind: queue.CmdExpire, QueueUID: base.QueueUID, PartitionUID: base.PartitionUID, EntryID: id, Generation: base.Generation, Expire: input}
-				e.active[id] = timer
-			}
-			commands = append(commands, cloneCommand(*timer.command))
-		case queue.TimerStartRetry:
+		if retry := e.retries.timers[id]; retry != nil {
+			effect := retry.effect
 			var current queue.TaskRecord
 			found := false
 			if err := e.store.Read(func(view queue.ReadView) error { current, found = view.Task(id); return nil }); err != nil {
 				return nil, err
 			}
-			if !found || current.State != queue.StateRetryPending || current.Generation != timer.generation || current.RetryGeneration != timer.retryGeneration {
+			if !found || current.State != queue.StateRetryPending || current.Generation != effect.Generation || current.RetryGeneration != effect.RetryGeneration {
 				continue
 			}
-			if timer.command == nil {
-				c := queue.Command{Kind: queue.CmdRetryReady, QueueUID: base.QueueUID, PartitionUID: base.PartitionUID, EntryID: id, Generation: base.Generation, RetryReady: &queue.RetryReadyInput{ExpectedRetryGeneration: timer.retryGeneration}}
-				timer.command = &c
-				e.active[id] = timer
-			}
-			commands = append(commands, cloneCommand(*timer.command))
+			commands = append(commands, queue.Command{Kind: queue.CmdRetryReady, QueueUID: e.scope.QueueUID, PartitionUID: e.scope.PartitionUID, EntryID: id, Generation: effect.Generation, RetryReady: &queue.RetryReadyInput{ExpectedRetryGeneration: effect.RetryGeneration}})
+			continue
 		}
+		timer := e.active[id]
+		if timer.command == nil {
+			var current queue.TaskRecord
+			found := false
+			if err := e.store.Read(func(view queue.ReadView) error { current, found = view.Task(id); return nil }); err != nil {
+				return nil, err
+			}
+			if !found || current.State != queue.StateLeased || current.Generation != timer.generation || !current.HasActiveToken || current.ActiveTokenHash != timer.token || current.LeaseRevision != timer.revision {
+				continue
+			}
+			input := &queue.ExpireInput{TokenHash: timer.token, ExpectedRevision: timer.revision}
+			if current.DeliveryCount < current.Policy.MaxDeliveryAttempts {
+				delay, err := randomRetryDelay(current.Policy, current.DeliveryCount)
+				if err != nil {
+					return nil, err
+				}
+				input.RetryDelay = delay
+				input.NextRetryGeneration = current.RetryGeneration + 1
+				if input.NextRetryGeneration == 0 {
+					return nil, errors.New("retry generation溢出")
+				}
+			}
+			timer.command = &queue.Command{Kind: queue.CmdExpire, QueueUID: e.scope.QueueUID, PartitionUID: e.scope.PartitionUID, EntryID: id, Generation: timer.generation, Expire: input}
+			e.active[id] = timer
+		}
+		commands = append(commands, cloneCommand(*timer.command))
 	}
 	cooldownCommands, err := e.dueCooldowns(now)
 	if err != nil {

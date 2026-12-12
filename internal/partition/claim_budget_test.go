@@ -361,6 +361,88 @@ func TestClaimCandidateReadUsesOnlyMetadataBudgetUntilBodyRead(t *testing.T) {
 	budget.releaseBytes(otherReads - smallBodyRoom)
 }
 
+func TestRetryBacklogAllowsClaimAndShortRetry(t *testing.T) {
+	root, identity := claimAndRetryWALFixture(t, maxTimerEntries, maxTimerEntries)
+	clock := &testMonoClock{}
+	r, err := openAuthorizedOwnerFixture(t, Options{DataDir: root, Identity: identity, Clock: clock, ManualTicks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeBatchTestRunner(t, r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := r.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.Status(); !s.Ready || s.RetryPending != maxTimerEntries || s.Leased != 0 {
+		t.Fatalf("重试积压恢复失败: %+v", s)
+	}
+	p, err := proposeFixtureCommand(r, ctx, runnerPublish())
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := <-p.Done
+	if published.Err != nil || published.Result.Code != queue.CodeApplied {
+		t.Fatalf("发布失败: %+v", published)
+	}
+	claimed, err := claimFixture(r, ctx, claimBudgetRequest(t, 1, 0))
+	if err != nil || len(claimed.Deliveries) != 1 || claimed.Deliveries[0].Result().EntryID != published.Result.EntryID {
+		t.Fatalf("4096 条重试阻塞新租约: count=%d err=%v", len(claimed.Deliveries), err)
+	}
+	if s := r.Status(); !s.Ready || s.Leased != 1 || s.ActiveTimers != maxTimerEntries+1 {
+		t.Fatalf("租约与重试未独立计数: %+v", s)
+	}
+	delivery := claimed.Deliveries[0]
+	result := delivery.Result()
+	settlement := nackAdmissionSettlement(t, result.EntryID.Position.Index, result.Generation, delivery.RawToken(), apiv1.Disposition_DISPOSITION_RETRYABLE, result.LeaseRevision)
+	session, err := ownerFixtureSession(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := r.ProposeNACKBatchAuthorized(ctx, session, []apicontract.Settlement{settlement})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := finishNACKAdmissionBatch(t, ctx, proposal)
+	if out.Err != nil || len(out.Result.Items) != 1 || out.Result.Items[0].Code != queue.CodeApplied {
+		t.Fatalf("短重试写入失败: %+v", out)
+	}
+	if s := r.Status(); !s.Ready || s.RetryPending != maxTimerEntries+1 || s.ActiveTimers != maxTimerEntries || s.Leased != 0 {
+		t.Fatalf("超窗重试应保留在任务表: %+v", s)
+	}
+	delay := out.Result.Items[0].RetryDelay
+	if delay <= 0 || delay >= queue.DefaultTaskPolicy(1).RetryMaxDelay {
+		t.Fatalf("短重试退避异常: %s", delay)
+	}
+	// 对同一已提交状态连续重建两次，超窗不会阻塞换主，也不能继承旧任期时间。
+	takeoverClock := &testMonoClock{}
+	takeover := newTimerEngine(takeoverClock, identity.Scope)
+	for term := uint64(2); term <= 3; term++ {
+		if err := takeover.rebuild(term, term, r.state); err != nil || takeover.count() != maxTimerEntries {
+			t.Fatal("超窗重试重建失败", err, takeover.count())
+		}
+		takeoverClock.tick.Add(int64(delay - 1))
+		if due, err := takeover.due(term, term); err != nil || len(due) != 0 {
+			t.Fatal("换主后提前重试", err, len(due))
+		}
+	}
+	takeoverClock.tick.Add(1)
+	if due, err := takeover.due(3, 3); err != nil || len(due) != 1 || due[0].EntryID != result.EntryID {
+		t.Fatal("换主后短重试丢失", err, len(due))
+	}
+	clock.tick.Store(int64(delay - 1))
+	if err := r.Tick(ctx); err != nil || r.Status().Available != 0 {
+		t.Fatal("短重试提前到期", err)
+	}
+	clock.tick.Store(int64(delay))
+	if err := r.Tick(ctx); err != nil || r.Status().Available != 1 {
+		t.Fatal("短重试未在长重试之前到期", err, r.Status())
+	}
+	if err := r.Tick(ctx); err != nil || r.Status().ActiveTimers != maxTimerEntries {
+		t.Fatal("短重试释放后未从索引补回长重试", err, r.Status())
+	}
+}
+
 func TestClaimLeaseCapacityUsesAll4096RealTimers(t *testing.T) {
 	const seededLeases = 4096 - 32
 	root, identity := claimCapacityWALFixture(t, seededLeases)
@@ -524,6 +606,10 @@ func readClaimCapacityFacts(ctx context.Context, runner *Runner) (claimCapacityF
 // claimCapacityWALFixture 用一次同步 WAL 写入构造可重放的真实旧 run：每项任务都经 v1 Publish 和 Claim 命令提交。
 // 这是正常持久化后关闭再重开的恢复夹具，不模拟断电；实际 lease/timer 仍由 Open/Campaign 重建。
 func claimCapacityWALFixture(t *testing.T, count int) (string, storage.Identity) {
+	return claimAndRetryWALFixture(t, count, 0)
+}
+
+func claimAndRetryWALFixture(t *testing.T, count, retries int) (string, storage.Identity) {
 	t.Helper()
 	identity := runnerIdentity([]uint64{1}, 1)
 	scope := identity.Scope
@@ -565,6 +651,11 @@ func claimCapacityWALFixture(t *testing.T, count int) (string, storage.Identity)
 		hash[0] = byte(i%255 + 1)
 		command := queue.Command{Kind: queue.CmdClaim, QueueUID: scope.QueueUID, PartitionUID: scope.PartitionUID, EntryID: id, Generation: 0, Claim: &queue.ClaimInput{ExpectedReadySequence: id.Position, TokenHash: hash, LeaseDuration: policy.LeaseDuration}}
 		appendCommand(command)
+	}
+	for i := 0; i < retries; i++ {
+		id := queue.EntryID{PartitionUID: scope.PartitionUID, Position: queue.Position{Index: firstTask + uint64(i)}}
+		nack := &queue.NACKInput{TokenHash: queue.TokenHash{byte(i%255 + 1)}, ExpectedRevision: 1, RetryDelay: policy.RetryMaxDelay, NextRetryGeneration: 1}
+		appendCommand(queue.Command{Kind: queue.CmdRetryableNACK, QueueUID: scope.QueueUID, PartitionUID: scope.PartitionUID, EntryID: id, NACK: nack})
 	}
 	root := t.TempDir()
 	directory, err := storage.OpenDirectory(root, identity)

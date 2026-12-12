@@ -3,6 +3,7 @@ package metaraft
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/dong123444/RivetMQ/internal/metastore"
@@ -68,42 +69,60 @@ type Status struct {
 
 // guardCall 将可能阻塞的本地 I/O 放在独立调用栈中，由 owner 外的计时器停用服务。
 func (r *Runner) guardCall(code metastore.FaultCode, operationName string, operation func() error) error {
+	return r.guardProgress(code, operationName, func(func()) error { return operation() })
+}
+
+// guardProgress 只接受操作自身报告的实际进展。单次 I/O 没有进展回调，仍按一次预算执行。
+func (r *Runner) guardProgress(code metastore.FaultCode, operationName string, operation func(advance func()) error) error {
 	if fault := r.guardFault.Load(); fault != nil {
 		return fault
 	}
 	done := make(chan error, 1)
 	started := time.Now()
 	r.ioWG.Add(1)
-	go func() { defer r.ioWG.Done(); done <- operation() }()
+	var lastProgress atomic.Int64
+	go func() {
+		defer r.ioWG.Done()
+		done <- operation(func() { lastProgress.Store(int64(time.Since(started))) })
+	}()
 	timer := time.NewTimer(r.options.Limits.OperationTimeout)
 	defer timer.Stop()
-	select {
-	case err := <-done:
-		if fault := r.guardFault.Load(); fault != nil {
+	for {
+		select {
+		case err := <-done:
+			if fault := r.guardFault.Load(); fault != nil {
+				return fault
+			}
+			return err
+		case <-timer.C:
+			// 按最后一条已校验记录的时间重新计算，避免进度通知堆积掩盖真正的阻塞。
+			elapsed := time.Since(started)
+			idle := elapsed - time.Duration(lastProgress.Load())
+			if remaining := r.options.Limits.OperationTimeout - idle; remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			fault := &metastore.Fault{
+				Code:             code,
+				LastTrustedIndex: r.appliedIndex,
+				Cause: fmt.Errorf("MetaRaft 本地操作超过进度预算: operation=%s elapsed=%s idle=%s limit=%s",
+					operationName, elapsed.Round(time.Millisecond), idle.Round(time.Millisecond), r.options.Limits.OperationTimeout),
+			}
+			if r.guardFault.CompareAndSwap(nil, fault) {
+				r.wireEpoch.Add(1)
+				r.statusMu.Lock()
+				r.status.Enabled = false
+				r.status.Ready = false
+				r.status.Epoch++
+				r.status.Fault = fault
+				r.statusMu.Unlock()
+				r.failAllWaiters(errors.Join(errUnknown, fault))
+			}
+			if current := r.guardFault.Load(); current != nil {
+				return current
+			}
 			return fault
 		}
-		return err
-	case <-timer.C:
-		fault := &metastore.Fault{
-			Code:             code,
-			LastTrustedIndex: r.appliedIndex,
-			Cause: fmt.Errorf("MetaRaft 本地操作超过进度预算: operation=%s elapsed=%s limit=%s",
-				operationName, time.Since(started).Round(time.Millisecond), r.options.Limits.OperationTimeout),
-		}
-		if r.guardFault.CompareAndSwap(nil, fault) {
-			r.wireEpoch.Add(1)
-			r.statusMu.Lock()
-			r.status.Enabled = false
-			r.status.Ready = false
-			r.status.Epoch++
-			r.status.Fault = fault
-			r.statusMu.Unlock()
-			r.failAllWaiters(errors.Join(errUnknown, fault))
-		}
-		if current := r.guardFault.Load(); current != nil {
-			return current
-		}
-		return fault
 	}
 }
 

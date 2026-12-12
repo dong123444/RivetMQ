@@ -604,6 +604,65 @@ func (s *StateStore) VisitTasks(fn func(queue.TaskRecord, BodyRef) error) error 
 		})
 	})
 }
+
+// RetryWindow 按条目位置倒序读取一页待重试任务。零游标从末尾开始，
+// 非零游标严格排除自身，即使它已离开重试索引也不会跳过相邻记录。
+func (s *StateStore) RetryWindow(before queue.EntryID, limit int) ([]queue.TimerEffect, bool, error) {
+	if limit < 1 || limit > 4096 {
+		return nil, false, errors.New("重试窗口限制必须为1至4096")
+	}
+	var upper []byte
+	if before != (queue.EntryID{}) {
+		key, err := keyEntry(before)
+		if err != nil || before.PartitionUID != s.identity.Scope.PartitionUID {
+			return nil, false, errors.New("重试窗口游标无效")
+		}
+		upper = key
+	}
+	var page []queue.TimerEffect
+	var more bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		index := tx.Bucket([]byte(BucketRetry))
+		if index == nil {
+			return &Fault{Code: FaultCorrupt, Cause: errors.New("缺少重试索引")}
+		}
+		view := newTxView(tx, s.identity)
+		cursor := index.Cursor()
+		var key, value []byte
+		if upper != nil {
+			key, value = cursor.Seek(upper)
+			if key != nil {
+				key, value = cursor.Prev()
+			} else {
+				key, value = cursor.Last()
+			}
+		} else {
+			key, value = cursor.Last()
+		}
+		for ; key != nil && len(page) < limit; key, value = cursor.Prev() {
+			id, err := decodeRow[queue.EntryID](value)
+			if err != nil {
+				return &Fault{Code: FaultCorrupt, Cause: err}
+			}
+			expected, err := keyEntry(id)
+			if err != nil || !bytes.Equal(expected, key) || id.PartitionUID != s.identity.Scope.PartitionUID {
+				return &Fault{Code: FaultCorrupt, Cause: errors.New("重试索引与条目身份不符")}
+			}
+			task, ok := view.Task(id)
+			if !ok || task.State != queue.StateRetryPending || view.err != nil {
+				return &Fault{Code: FaultCorrupt, Cause: errors.Join(view.err, errors.New("重试索引与任务状态不符"))}
+			}
+			page = append(page, queue.TimerEffect{Kind: queue.TimerStartRetry, EntryID: id, Generation: task.Generation, RetryGeneration: task.RetryGeneration, Duration: task.RetryDelay})
+		}
+		more = key != nil
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return page, more, nil
+}
+
 func (s *StateStore) RetentionWindow(kind queue.RetentionKind, after queue.RetentionSequence, limit uint32) ([]queue.RetentionCandidate, error) {
 	if limit == 0 || limit > 4096 {
 		return nil, errors.New("保留窗口限制必须为1至4096")

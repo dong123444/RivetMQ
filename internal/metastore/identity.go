@@ -307,6 +307,9 @@ func OpenDirectory(root string, identity Identity, limits ...Limits) (*Directory
 	if len(knownRuns) >= resourceLimits.MaxRuns {
 		return closeLockOnError(&Fault{Code: FaultResource, Cause: errors.New("MetaRaft运行目录达到上限")})
 	}
+	if len(knownRuns)+1 >= resourceLimits.MaxRuns-resourceLimits.MaxRuns/5 {
+		fmt.Fprintf(os.Stderr, "MetaRaft 运行目录容量预警 runs=%d/%d\n", len(knownRuns)+1, resourceLimits.MaxRuns)
+	}
 	hadHistory := len(knownRuns) != 0
 	var runID [16]byte
 	var runDir string

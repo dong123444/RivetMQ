@@ -154,11 +154,13 @@ type Directory struct {
 	mu       sync.Mutex
 	// 独立仓库写锁跨多个Repository实例共享；不参与目录Close或资源计数短锁。
 	snapshotMu sync.Mutex
-	users      uint32
-	operations uint32
-	closed     bool
-	poisonErr  error
-	closeErr   error
+	// 只串行化 WAL 前缀枚举、释放和回收，不跨快照内容校验持有。
+	walPrefixMu sync.Mutex
+	users       uint32
+	operations  uint32
+	closed      bool
+	poisonErr   error
+	closeErr    error
 }
 
 // OpenDirectory 验证目录内容并取得独占锁，再创建本次运行的派生目录。

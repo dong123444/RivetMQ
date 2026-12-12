@@ -278,7 +278,7 @@ func (b *SnapshotBuild) publishLocked(ctx context.Context, limits SnapshotCandid
 		} else {
 			ownerErr = errors.Join(ownerErr, b.closeNow())
 		}
-		return storage.SnapshotManifest{}, ownerErr
+		return committed.manifest, ownerErr
 	}
 	if !committed.committed {
 		_ = b.closeNow()
@@ -289,21 +289,23 @@ func (b *SnapshotBuild) publishLocked(ctx context.Context, limits SnapshotCandid
 		err = errors.Join(err, b.preserveAfterUnknown(operation, err))
 		return storage.SnapshotManifest{}, err
 	}
-	if _, err = r.callSynchronous(ownerRequest{kind: requestSnapshotCompact, ctx: ctx, epoch: info.Epoch, compactIndex: manifest.Index}); err != nil {
-		freezeErr = err
+	// 压缩已在 owner 中完成。耗时的恢复材料核对和文件清理留给快照工作线程。
+	// 调用方取消时保留尚未处理的前缀，不能据此撤销已成功的发布。
+	if err = committed.walPrefix.Reclaim(ctx, repo); err != nil {
 		if snapshotOperationUnknown(err) {
-			_ = r.catalog.BlockGC()
-			_ = operation.Freeze(err)
+			_ = committed.catalog.BlockGC()
+			freezeErr = err
 			r.fail(&storage.Fault{Code: storage.FaultIO, Cause: err})
-		} else if !errors.Is(err, ErrStopped) {
-			r.fail(err)
+			return manifest, err
 		}
-		return manifest, err
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return manifest, err
+		}
 	}
 	if err = closeOperation(); err != nil {
 		freezeErr = err
 		freezeErr = errors.Join(freezeErr, operation.Freeze(err))
-		_ = r.catalog.BlockGC()
+		_ = committed.catalog.BlockGC()
 		r.fail(&storage.Fault{Code: storage.FaultIO, Cause: err})
 		return manifest, err
 	}
@@ -388,5 +390,11 @@ func (r *Runner) commitSnapshotPublication(request ownerRequest, epoch uint64) o
 	}
 	r.snapshotAnchor = marker
 	build.markSnapshotPublished(manifest.Index, manifest.Term)
-	return ownerReply{manifest: manifest, committed: true, snapshotRootRetained: true}
+	// marker 已同步，压缩属于本次提交的收尾。继续由同一个 owner 处理，
+	// 避免原请求取消或收件箱满导致已提交的锚点漏压缩、误停用副本。
+	err = r.compactPublishedSnapshot(manifest.Index, epoch)
+	if err != nil && !errors.Is(err, ErrStopped) {
+		r.fail(err)
+	}
+	return ownerReply{manifest: manifest, committed: true, snapshotRootRetained: true, catalog: r.catalog, walPrefix: storage.ReleasedWALPrefix(r.log), err: err}
 }

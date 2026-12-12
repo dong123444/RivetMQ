@@ -35,7 +35,10 @@ func (r *Runner) OpenSnapshotExport(ctx context.Context, manifest storage.Snapsh
 		r.bodyStoreMu.RUnlock()
 		return nil, r.finishSnapshotExportSetup(epoch, operation, catalog, manifest.Generation, false, err)
 	}
-	r.pinSnapshotGeneration(manifest.Generation)
+	if !r.pinSnapshotGeneration(manifest.Generation) {
+		r.bodyStoreMu.RUnlock()
+		return nil, r.finishSnapshotExportSetup(epoch, operation, catalog, manifest.Generation, false, storage.ErrBodyCatalogHeld)
+	}
 	generation, err := repo.ReadGeneration(workCtx, manifest)
 	if err != nil {
 		r.bodyStoreMu.RUnlock()

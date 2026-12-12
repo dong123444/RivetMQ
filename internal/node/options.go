@@ -40,6 +40,7 @@ type Options struct {
 	Limits                raftplane.Limits  `json:"limits"`
 	Public                *PublicOptions    `json:"public,omitempty"`
 	// 快照周期维护开关：间隔<=0或阈值==0时关闭本节点的周期性快照+压缩+代际退休。
+	MetaCapacityMultiplier       int           `json:"meta_capacity_multiplier,omitempty"`
 	SnapshotMaintenanceInterval  time.Duration `json:"snapshot_maintenance_interval"`
 	SnapshotMaintenanceThreshold uint64        `json:"snapshot_maintenance_threshold"`
 	// RaftElectionTick放宽Meta与数据分区的选举超时（tick数，100ms/tick）；0=沿用默认10。
@@ -62,6 +63,7 @@ type bootstrapDescription struct {
 	DevelopmentSingleHost        bool                 `json:"development_single_host"`
 	Limits                       bootstrapLimits      `json:"limits"`
 	Public                       *PublicOptions       `json:"public,omitempty"`
+	MetaCapacityMultiplier       int                  `json:"meta_capacity_multiplier,omitempty"`
 	SnapshotMaintenanceInterval  time.Duration        `json:"snapshot_maintenance_interval"`
 	SnapshotMaintenanceThreshold uint64               `json:"snapshot_maintenance_threshold"`
 	RaftElectionTick             int                  `json:"raft_election_tick"`
@@ -198,7 +200,7 @@ func DecodeBootstrap(r io.Reader, configDir string) (Options, error) {
 		}
 		peers[i] = raftplane.Peer{NodeUID: peer.NodeUID, Endpoint: peer.Endpoint, SAN: peer.SAN, FaultDomain: peer.FaultDomain, Fingerprint: fingerprint}
 	}
-	options := Options{ClusterUID: description.ClusterUID, NodeUID: description.NodeUID, MetaGroupUID: description.MetaGroupUID, MetaPeers: metaPeers, Peers: peers, DataDir: description.DataDir, ListenAddress: description.ListenAddress, DevelopmentSingleNode: description.DevelopmentSingleNode, DevelopmentSingleHost: description.DevelopmentSingleHost, Limits: description.Limits.raftLimits(), Public: description.Public, SnapshotMaintenanceInterval: description.SnapshotMaintenanceInterval, SnapshotMaintenanceThreshold: description.SnapshotMaintenanceThreshold, RaftElectionTick: description.RaftElectionTick, CA: ca, Certificate: cert, Key: key}
+	options := Options{ClusterUID: description.ClusterUID, NodeUID: description.NodeUID, MetaGroupUID: description.MetaGroupUID, MetaPeers: metaPeers, Peers: peers, DataDir: description.DataDir, ListenAddress: description.ListenAddress, DevelopmentSingleNode: description.DevelopmentSingleNode, DevelopmentSingleHost: description.DevelopmentSingleHost, Limits: description.Limits.raftLimits(), Public: description.Public, MetaCapacityMultiplier: description.MetaCapacityMultiplier, SnapshotMaintenanceInterval: description.SnapshotMaintenanceInterval, SnapshotMaintenanceThreshold: description.SnapshotMaintenanceThreshold, RaftElectionTick: description.RaftElectionTick, CA: ca, Certificate: cert, Key: key}
 	if err := options.Validate(); err != nil {
 		return Options{}, err
 	}
@@ -277,7 +279,13 @@ func validateBootstrapKeys(data []byte) error {
 		}
 		return nil
 	}
-	if err := check(root, keySet("cluster_uid", "node_uid", "meta_group_uid", "meta_peers", "peers", "data_dir", "listen_address", "development_single_node", "development_single_host", "limits", "public", "snapshot_maintenance_interval", "snapshot_maintenance_threshold", "raft_election_tick", "ca_file", "certificate_file", "key_file"), "root"); err != nil {
+	if raw, ok := root["meta_capacity_multiplier"]; ok {
+		var scale int
+		if err := json.Unmarshal(raw, &scale); err != nil || scale < 1 || scale > 4 {
+			return errors.New("meta_capacity_multiplier 必须是 1 至 4 的整数")
+		}
+	}
+	if err := check(root, keySet("cluster_uid", "node_uid", "meta_group_uid", "meta_peers", "peers", "data_dir", "listen_address", "development_single_node", "development_single_host", "limits", "public", "snapshot_maintenance_interval", "snapshot_maintenance_threshold", "meta_capacity_multiplier", "raft_election_tick", "ca_file", "certificate_file", "key_file"), "root"); err != nil {
 		return err
 	}
 	for _, field := range []string{"meta_peers", "peers"} {
@@ -390,7 +398,21 @@ func validateDataRootPath(root string) error {
 	return nil
 }
 
+func (o Options) metaStoreLimits() metastore.Limits {
+	l := metastore.DefaultLimits()
+	scale := max(1, o.MetaCapacityMultiplier)
+	l.MaxLogEntries *= scale
+	l.MaxLogBytes *= int64(scale)
+	l.MaxRecoveryBytes *= int64(scale)
+	l.MaxWALSegments *= scale
+	l.MaxRuns *= scale
+	return l
+}
+
 func (o Options) Validate() error {
+	if o.MetaCapacityMultiplier < 0 || o.MetaCapacityMultiplier > 4 {
+		return errors.New("meta_capacity_multiplier 超出范围")
+	}
 	if !validUID(string(o.ClusterUID)) || !validUID(string(o.NodeUID)) || !validUID(string(o.MetaGroupUID)) {
 		return errors.New("cluster/node/metagroup UID无效")
 	}

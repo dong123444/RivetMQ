@@ -218,6 +218,10 @@ func validateServiceLifecycleBuckets(tx *bolt.Tx) error {
 
 // validateServiceLifecycleStorage 从不可变审计、授权和退休记录重建当前会话和账本。
 func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error {
+	return validationProgress(nil).validateServiceLifecycleStorage(tx, logical)
+}
+
+func (p validationProgress) validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error {
 	if err := validateServiceLifecycleBuckets(tx); err != nil {
 		return err
 	}
@@ -229,7 +233,7 @@ func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error 
 	ledgers, grants, retirements, audits := tx.Bucket(bucketServiceLedgers), tx.Bucket(bucketServiceDataGrants), tx.Bucket(bucketServiceRetirements), tx.Bucket(bucketAudits)
 	originHistory := newExecutionOriginHistoryState(logical)
 	// 先证明每个成功事件仍有对应不可变行，避免保存与历史总量成比例的集合。
-	if err := audits.ForEach(func(key, raw []byte) error {
+	if err := p.forEach(audits, func(key, raw []byte) error {
 		if raw == nil || len(raw) > 8<<20 {
 			return errors.New("Audit编码超过8MiB")
 		}
@@ -374,7 +378,7 @@ func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error 
 		return errors.New("服务会话当前head与完整历史不一致")
 	}
 	// 通过Action与Audit定位每条授权和退休历史，拒绝没有原动作的残留行。
-	if err := grants.ForEach(func(k, raw []byte) error {
+	if err := p.forEach(grants, func(k, raw []byte) error {
 		if raw == nil || len(raw) > 8<<20 {
 			return errors.New("Grant编码超过8MiB")
 		}
@@ -386,7 +390,7 @@ func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error 
 	}); err != nil {
 		return err
 	}
-	if err := retirements.ForEach(func(k, raw []byte) error {
+	if err := p.forEach(retirements, func(k, raw []byte) error {
 		if raw == nil || len(raw) > 8<<20 {
 			return errors.New("退休记录编码超过8MiB")
 		}
@@ -399,7 +403,7 @@ func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error 
 		return err
 	}
 	// 每次只保留一条账本和一条审计，按顺序重建grant并核对完整写摘要。
-	return ledgers.ForEach(func(k, raw []byte) error {
+	return p.forEach(ledgers, func(k, raw []byte) error {
 		if raw == nil || len(raw) > 8<<20 {
 			return errors.New("账本编码超过8MiB")
 		}
@@ -458,6 +462,7 @@ func validateServiceLifecycleStorage(tx *bolt.Tx, logical meta.StateMeta) error 
 				}
 				rebuilt = next
 			}
+			p.completed()
 			if a.Kind == meta.CmdRecordServiceTarget && a.Result.Code == meta.CodeApplied && a.TargetRequest != nil && a.TargetRequest.Observation.Subject == claim {
 				next, code, err := meta.ObserveServiceDataLedger(rebuilt, *a.TargetRequest, a.Position)
 				if err != nil || code != meta.CodeApplied {

@@ -180,12 +180,12 @@ func writeServiceRetirementProof(tx *bolt.Tx, w meta.ServiceRetirementWrite) err
 	return putStateValue(tx.Bucket(bucketServiceRetirementProgress), serviceKey(id), w.Progress)
 }
 
-func validateServiceRetirementProofHistory(tx *bolt.Tx, logical meta.StateMeta, peers []Peer) error {
+func (p validationProgress) validateServiceRetirementProofHistory(tx *bolt.Tx, logical meta.StateMeta, peers []Peer) error {
 	v := &boltReadView{tx: tx, meta: logical}
 	proofs := tx.Bucket(bucketServiceRetirementProofs)
 	progress := tx.Bucket(bucketServiceRetirementProgress)
 	proofCount := 0
-	if err := progress.ForEach(func(k, raw []byte) error {
+	if err := p.forEach(progress, func(k, raw []byte) error {
 		id, err := serviceKeyFromBytes(k)
 		r, found := v.ServiceRetirement(id)
 		var p meta.ServiceRetirementProgress

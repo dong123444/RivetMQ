@@ -77,6 +77,25 @@ func shortNodeRoot(t *testing.T) string {
 	return filepath.Join(base, "n")
 }
 
+func TestMetaCapacityMultiplier(t *testing.T) {
+	o := testNodeOptions(t)
+	base := o.metaStoreLimits()
+	for _, scale := range []int{1, 2, 3, 4} {
+		o.MetaCapacityMultiplier = scale
+		l := o.metaStoreLimits()
+		if l.MaxRuns != scale*base.MaxRuns || l.MaxWALSegments != scale*base.MaxWALSegments ||
+			l.MaxRecoveryBytes != int64(scale)*base.MaxRecoveryBytes || l.MaxLogBytes != int64(scale)*base.MaxLogBytes ||
+			l.MaxLogEntries != scale*base.MaxLogEntries {
+			t.Fatalf("容量倍率未完整应用: %d %+v", scale, l)
+		}
+	}
+	for _, raw := range []string{"0", "5", "-1", "null", "1.5", `"2"`} {
+		if validateBootstrapKeys([]byte(`{"meta_capacity_multiplier":`+raw+`}`)) == nil {
+			t.Fatalf("接受了无效倍率: %s", raw)
+		}
+	}
+}
+
 func TestOptionsRejectsImplicitRF1AndStaticPeerMismatch(t *testing.T) {
 	o := testNodeOptions(t)
 	o.DevelopmentSingleNode = false
@@ -247,6 +266,15 @@ func TestOptionsAcceptsDataOnlyPeerSetAndControllerDigest(t *testing.T) {
 	decoded, err := DecodeBootstrap(strings.NewReader(string(encoded)), dir)
 	if err != nil || localMetaReplica(decoded) != 0 || len(decoded.Peers) != 4 || decoded.metaBootstrapDigest() != controllerOptions.metaBootstrapDigest() {
 		t.Fatalf("D 启动描述未能按无本机Meta身份解码: err=%v", err)
+	}
+	description.MetaCapacityMultiplier = 2
+	scaled, err := json.Marshal(description)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, err := DecodeBootstrap(strings.NewReader(string(scaled)), dir)
+	if err != nil || expanded.MetaCapacityMultiplier != 2 || expanded.metaBootstrapDigest() != decoded.metaBootstrapDigest() {
+		t.Fatalf("本机容量倍率不应改变成员身份: %v", err)
 	}
 	mutations := map[string]func(*processStartJSON){
 		"缺少 controller seed": func(start *processStartJSON) { start.Peers = append(start.Peers[:1], start.Peers[2:]...) },

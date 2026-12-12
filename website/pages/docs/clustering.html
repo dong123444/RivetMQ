@@ -9,6 +9,25 @@
 <h2 id="enroll-and-replace">登记节点与替换副本</h2>
 <p>纯 DATA 节点由 Admin 的登记操作加入目录。登记输入绑定 NodeUID、公布地址、证书 SAN 与证书 SHA-256 指纹；后台还会发现目标真实 Boot 并进行反向挑战。登记回执表示意图已提交，后续通过原 ActionID 查询执行阶段。激活和 MANAGEMENT 安装完成也不代表该节点已有分区 DATA 服务能力。</p>
 <p>RF3 副本替换针对一个既有分区一次进行。管理操作校验现有 owner、放置代次、队列 revision、被替换节点和目标 DATA 节点。工作流先追赶 learner，再提交联合配置、完成新放置，最后封口旧副本。切换期间可能短暂未就绪；旧节点离线会延迟本机封口。使用原 ActionID 查询进度，不要因响应未知而另发替换操作。</p>
+<h2 id="move-hosts">如何把副本分到不同主机？</h2>
+<p>先做<a href="/docs/maintenance/#host-risk">单机故障检查</a>和异机备份。若 Meta 的多数派集中在一台主机，只搬 Data 仍会在主机故障时失去控制面。先确定是否需要改变固定的 Meta 成员。</p>
+<h3>保留原 Meta，只替换已有 RF3 分区的一名副本</h3>
+<ol>
+  <li>准备另一台主机、独立数据目录、全新节点 UID、可达端点和节点证书。按<a href="/docs/configuration/#identity-and-members">初始成员配置</a>保留原 Meta 列表，加入纯 DATA 节点自身的 peer 信息。</li>
+  <li>用具备 <code>cluster.membership</code> 权限的管理员调用 <code>Admin.EnrollDataNode</code>，填写节点 UID、端点、证书 SAN、指纹与真实故障域。按<a href="/docs/install/">部署指南</a>启动目标节点。保留登记 ActionID，用 <code>GetOperation</code> 跟踪至完成，核对目标为 ACTIVE 且管理用途已就绪。</li>
+  <li>重新调用 <code>DescribeCluster</code>，从 Admin gRPC 的 <code>DescribeQueue</code> 响应核对 <code>desired_replicas</code> 和 <code>actual_voters</code>。按当前目录和放置填写<a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/client/replica_replacement.go">ReplicaReplacementInput</a>，指定旧节点和副本、目标节点及其 revision、集群未使用的正整数 ReplicaID。为本次替换保存独立的 ActionID、非零 16 字节 AttemptID 和请求内容，再调用 <code>Admin.BeginReplicaReplacement</code>。</li>
+  <li>用替换的原 ActionID 查询 <code>GetOperation</code>。<code>CLEANUP_PENDING</code> 表示已切换但仍需旧节点封口，保持旧节点可达。等到 <code>COMPLETED</code>，复核实际 voter、DATA 授权、分区就绪和测试任务收发，再处理下一份副本。旧节点若兼任 Meta 成员，必须保留其控制面服务。</li>
+</ol>
+<p>可先在源码根目录运行<a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/internal/node/public_data_test.go">本机 RF3 替换测试</a>，观察临时节点间的副本切换。此测试不会变更已有集群，也无法验证实际主机隔离。</p>
+<pre><code class="language-sh">go test -mod=readonly -count=1 -run '^TestAutoReplaceRF3$' ./internal/node</code></pre>
+<h3>需要改变 Meta 成员，或从单副本迁往三副本</h3>
+<ol>
+  <li>用新的集群身份、空数据目录和匹配的证书，在三台独立主机上建立新的三成员 Meta 集群。重新配置权限、队列与策略，确认每个 RF3 分区的实际 voter 分散在三台主机。先用测试任务核对完整收发。</li>
+  <li>暂停旧集群的业务发布，记录切换时间和最后确认的业务事件。让旧 Worker 处理完待办、在租和等待重试的任务，单独对账死信与 UNKNOWN。保留原集群、分区、消息 ID、EntryID、管理回执及接收端业务回执。</li>
+  <li>对无法排空的任务，只从可信业务记录取回正文，核实尚未完成后按原业务幂等键补发，记录新旧条目映射。新集群不会自动继承旧条目身份、投递次数或审计记录。无法确定处理结果时，保留旧集群继续核查。</li>
+  <li>切换应用的集群 UID、队列 UID、端点、CA 与凭据，先验证一笔真实业务，再逐步恢复流量。保留旧数据和异机备份至对账完成。需要切回时先暂停新写入，核对切换后新增的任务与业务回执，避免双发。</li>
+</ol>
+<p>不要直接修改原集群的 <code>meta_peers</code>、复制单个节点的运行目录或把同一目录同时挂到两台主机。迁移前请阅读<a href="/docs/maintenance/#upgrade-and-rollback">版本与回退限制</a>。</p>
 <h2 id="verify-cluster">检查清单</h2>
 <ul>
 <li>对照集群目录确认节点角色、端点和证书 SAN；证书指纹须与登记对象一致。</li>

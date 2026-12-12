@@ -14,12 +14,12 @@ func (r *Runner) RetireAnchoredSnapshotGenerations(ctx context.Context, maxRetir
 	return r.retireAnchoredSnapshotGenerations(ctx, maxRetire)
 }
 
-// retireAnchoredSnapshotGenerations在空闲时退休严格早于当前快照锚点的旧代，
+// retireAnchoredSnapshotGenerations退休严格早于当前快照锚点的旧代，
 // 每轮每分区最多maxRetire代。复用既有RetireSnapshotGeneration的owner/worker管线做
 // 校验+耐久删除；成功后从snapshotRoots/snapshotRootManifests摘除并释放catalog代际根。
 //
 // 退休路径绝不触发BlockGC/Freeze/Runner.fail：未知或耐久错误只缓存到本分区维护状态并
-// 停止后续维护，可重试错误（被pin/预算不足/拒绝）仅记录后继续下一候选。
+// 停止后续维护。读者占用时继续下一候选，预算或仓库错误交给节点记录。
 func (r *Runner) retireAnchoredSnapshotGenerations(ctx context.Context, maxRetire int) error {
 	if r == nil || ctx == nil || maxRetire <= 0 {
 		return nil
@@ -35,7 +35,12 @@ func (r *Runner) retireAnchoredSnapshotGenerations(ctx context.Context, maxRetir
 		return stopped
 	}
 
-	// 复制候选：仅取严格早于锚点且当前未被pin的代际，按index升序稳定退休顺序。
+	// snapshotAnchor 只由 owner 读写。这里用已发布的位点初筛，
+	// 实际退休前由 owner 重新核对当时的锚点与根表。
+	index := r.Status().SnapshotIndex
+	if index == 0 {
+		return nil
+	}
 	type candidate struct {
 		generation [16]byte
 		index      uint64
@@ -43,9 +48,8 @@ func (r *Runner) retireAnchoredSnapshotGenerations(ctx context.Context, maxRetir
 	var candidates []candidate
 	r.snapshotRetireMu.Lock()
 	r.snapshotRootsMu.Lock()
-	anchor := r.snapshotAnchor
 	for generation, manifest := range r.snapshotRootManifests {
-		if manifest.Index >= anchor.Index {
+		if manifest.Index >= index {
 			continue
 		}
 		if r.snapshotGenerationPins[generation] != 0 {
@@ -76,15 +80,11 @@ func (r *Runner) retireAnchoredSnapshotGenerations(ctx context.Context, maxRetir
 				r.stopSnapshotMaintenance(err)
 				return err
 			}
-			// 被pin/预算不足/退休拒绝等：本轮跳过，下轮再试。
-			r.recordRetireRetry(err)
-			continue
-		}
-		// 退休成功：摘除本分区索引并按固定锁序释放catalog代际根。
-		root := r.retireSnapshotRoot(entry.generation)
-		if err := r.releaseRetiredGenerationRoot(root); err != nil {
-			// 文件已耐久删除，仅catalog根引用残留：记录但不重开退休（map已摘除）。
-			r.recordRetireRetry(err)
+			if errors.Is(err, storage.ErrBodyCatalogHeld) || errors.Is(err, storage.ErrSnapshotRetirementCurrent) {
+				continue
+			}
+			// 预算、取消和仓库校验错误都交给上层记录，避免末项失败被当成成功。
+			return err
 		}
 		retired++
 	}
@@ -101,23 +101,6 @@ func (r *Runner) retireSnapshotRoot(generation [16]byte) storage.BodyProtection 
 	delete(r.snapshotRoots, generation)
 	delete(r.snapshotRootManifests, generation)
 	return root
-}
-
-// releaseRetiredGenerationRoot释放已退休代的catalog根；句柄缺失视为幂等成功。
-func (r *Runner) releaseRetiredGenerationRoot(root storage.BodyProtection) error {
-	if root == (storage.BodyProtection{}) {
-		return nil
-	}
-	r.bodyStoreMu.RLock()
-	catalog := r.catalog
-	r.bodyStoreMu.RUnlock()
-	if catalog == nil {
-		return nil
-	}
-	if err := catalog.ReleaseGenerationRoot(root); err != nil && !errors.Is(err, storage.ErrBodyCatalogHandle) {
-		return err
-	}
-	return nil
 }
 
 // isRetireTerminalError判定退休错误是否为必须停用本分区维护的未知/耐久错误。
@@ -140,12 +123,6 @@ func (r *Runner) snapshotRetireStopped() error {
 	defer r.snapshotRetireStopMu.Unlock()
 	return r.snapshotRetireStop
 }
-
-// recordRetireRetry记录一次可重试的退休失败。仓库无文本日志通道，且分区观测使用固定
-// StorageFailure标签集合（新增标签会牵动telemetry cardinality），故对预期内的可重试错误
-// （被pin/预算不足/拒绝）保持静默——退休幂等，下一维护轮会再试。真正的耐久/未知错误
-// 由stopSnapshotMaintenance缓存并通过Status.SnapshotMaintenanceStopped暴露。
-func (r *Runner) recordRetireRetry(err error) {}
 
 func bytesLess(a, b []byte) bool {
 	for i := range a {

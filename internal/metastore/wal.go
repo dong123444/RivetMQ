@@ -45,6 +45,7 @@ type walStore struct {
 	state     raftpb.HardState
 	entries   []raftpb.Entry
 	logBytes  int64
+	warned    bool
 	closed    bool
 	failed    error
 }
@@ -151,6 +152,7 @@ func OpenWAL(directory *Directory, hook Hook) (RaftLogStore, RecoveredLog, error
 		return nil, RecoveredLog{}, fault
 	}
 	store := &walStore{writer: writer, directory: directory, hook: hook, state: recovered.HardState, entries: cloneEntries(recovered.Entries), logBytes: finalLogBytes(recovered.Entries)}
+	store.checkCapacity()
 	failed = false
 	return store, recovered, nil
 }
@@ -194,7 +196,21 @@ func (s *walStore) Persist(state raftpb.HardState, entries []raftpb.Entry) error
 	s.entries = entriesAfterSync
 	s.state = plan.state
 	s.logBytes = plan.bytes
+	s.checkCapacity()
 	return nil
+}
+
+// LogUsage 供独占持有 WAL 的 owner 在写入之间检查，不在写事务中并发读取。
+func (s *walStore) LogUsage() (int, int64) { return len(s.entries), s.logBytes }
+
+func (s *walStore) checkCapacity() {
+	l := s.directory.limits
+	// 按剩余额度判断，避免乘法溢出。跨过阈值才告警，不随每次持久化重复打印。
+	high := len(s.entries) >= l.MaxLogEntries-l.MaxLogEntries/5 || s.logBytes >= l.MaxLogBytes-l.MaxLogBytes/5
+	if high && !s.warned {
+		fmt.Fprintf(os.Stderr, "MetaRaft 日志容量预警 entries=%d/%d bytes=%d/%d\n", len(s.entries), l.MaxLogEntries, s.logBytes, l.MaxLogBytes)
+	}
+	s.warned = high
 }
 
 func (s *walStore) fail(err error) error {

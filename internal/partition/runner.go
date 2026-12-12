@@ -193,6 +193,7 @@ type ownerReply struct {
 	root                         storage.BodyProtection
 	committed                    bool
 	snapshotRootRetained         bool
+	walPrefix                    storage.WALPrefix
 	err                          error
 	facts                        ReplicaFacts
 	dataRead                     DataReadProof
@@ -1031,7 +1032,7 @@ func (r *Runner) admit(data []byte, ctx context.Context, epoch uint64, timerKey 
 			r.noteAdmissionReject(reason)
 			return admissionError(reason)
 		}
-		if claim && r.timers.count()+r.reserved >= 4096 {
+		if claim && r.timers.leaseCount()+r.reserved >= maxTimerEntries {
 			return ErrNotAdmitted
 		}
 		appendProposal := func() error {

@@ -51,17 +51,21 @@ func (r *Runner) endSnapshotWorker() {
 	r.snapshotWorkers.Done()
 }
 
-func (r *Runner) pinSnapshotGeneration(generation [16]byte) {
+func (r *Runner) pinSnapshotGeneration(generation [16]byte) bool {
 	r.snapshotRootsMu.Lock()
+	defer r.snapshotRootsMu.Unlock()
+	if r.snapshotGenerationPins[generation] == snapshotRetirementReserved {
+		return false
+	}
 	r.snapshotGenerationPins[generation]++
-	r.snapshotRootsMu.Unlock()
+	return true
 }
 
 func (r *Runner) unpinSnapshotGeneration(generation [16]byte) {
 	r.snapshotRootsMu.Lock()
 	if count := r.snapshotGenerationPins[generation]; count > 1 {
 		r.snapshotGenerationPins[generation] = count - 1
-	} else {
+	} else if count == 1 {
 		delete(r.snapshotGenerationPins, generation)
 	}
 	r.snapshotRootsMu.Unlock()
@@ -128,7 +132,9 @@ func (r *Runner) SnapshotManifest(ctx context.Context, index uint64) (result sto
 		if decodeErr != nil || manifest.Index != index {
 			continue
 		}
-		r.pinSnapshotGeneration(manifest.Generation)
+		if !r.pinSnapshotGeneration(manifest.Generation) {
+			return storage.SnapshotManifest{}, storage.ErrBodyCatalogHeld
+		}
 		generation, readErr := repo.ReadGeneration(workCtx, manifest)
 		if readErr != nil {
 			if snapshotOperationUnknown(readErr) {
@@ -203,7 +209,9 @@ func (r *Runner) CopyTo(ctx context.Context, manifest storage.SnapshotManifest, 
 	if err != nil {
 		return errors.Join(err, operation.Close())
 	}
-	r.pinSnapshotGeneration(manifest.Generation)
+	if !r.pinSnapshotGeneration(manifest.Generation) {
+		return errors.Join(storage.ErrBodyCatalogHeld, operation.Close())
+	}
 	preserveGenerationPin := false
 	defer func() {
 		if !preserveGenerationPin {
@@ -415,7 +423,7 @@ func (r *Runner) startSnapshotTransfer(epoch uint64, message raftpb.Message) {
 		// 从当前已应用合同重新发布快照，让下一次Raft发送携带真实新配置。
 		state, _, err := r.state.CommittedView()
 		if err == nil && state.Membership.Plan.NewReplicaID == message.To && state.Membership.Phase >= queue.ReplicaMembershipLearner && peerConfMember(state.ConfState, message.To) {
-			r.refreshJoinSnapshot(epoch, message.To)
+			r.refreshJoinSnapshot(epoch)
 		}
 		reportFailure()
 		return
@@ -473,7 +481,12 @@ func (r *Runner) startSnapshotTransfer(epoch uint64, message raftpb.Message) {
 		reportFailure()
 		return
 	}
-	r.pinSnapshotGeneration(manifest.Generation)
+	if !r.pinSnapshotGeneration(manifest.Generation) {
+		r.endSnapshotWorker()
+		cleanupSetup(pin)
+		reportFailure()
+		return
+	}
 	position := queue.Position{Index: message.Snapshot.Metadata.Index}
 	span := startSnapshotOperation(r.options.OperationObserver, context.Background(), r.identity.Scope, SnapshotPhaseTransfer)
 	go func() {
@@ -524,7 +537,7 @@ func (r *Runner) startSnapshotTransfer(epoch uint64, message raftpb.Message) {
 	}()
 }
 
-func (r *Runner) refreshJoinSnapshot(epoch, target uint64) {
+func (r *Runner) refreshJoinSnapshot(epoch uint64) {
 	if !r.joinSnapshotBuilding.CompareAndSwap(false, true) {
 		return
 	}
@@ -539,10 +552,8 @@ func (r *Runner) refreshJoinSnapshot(epoch, target uint64) {
 		if epoch != r.runtime.epoch() || ctx.Err() != nil {
 			return
 		}
-		manifest, err := r.CreateSnapshot(ctx, DefaultSnapshotCandidateLimits())
-		if err == nil && epoch == r.runtime.epoch() && peerConfMember(manifest.ConfState, target) {
-			err = r.Compact(ctx, manifest.Index)
-		}
+		// 发布成功已在 owner 内压缩，后续发送仍由 Raft 检查目标成员。
+		_, err := r.CreateSnapshot(ctx, DefaultSnapshotCandidateLimits())
 		if err != nil && ctx.Err() == nil && epoch == r.runtime.epoch() {
 			r.emitStorageFailure(Event{Kind: "STORAGE_FAILURE", Failure: FailureSnapshotTransfer})
 		}
@@ -594,7 +605,9 @@ func (r *Runner) snapshotManifestForMessage(snapshot *raftpb.Snapshot, epoch uin
 	if err != nil || string(snapshot.Data) != key {
 		return storage.SnapshotManifest{}, errors.Join(storage.ErrSnapshotConflict, err)
 	}
-	r.pinSnapshotGeneration(manifest.Generation)
+	if !r.pinSnapshotGeneration(manifest.Generation) {
+		return storage.SnapshotManifest{}, storage.ErrBodyCatalogHeld
+	}
 	if _, err = repo.ReadGeneration(ctx, *manifest); err != nil {
 		if snapshotOperationUnknown(err) {
 			operationFinished = true

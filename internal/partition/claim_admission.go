@@ -291,7 +291,7 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 		return apicontract.ClaimOutcome{}, false, false, err
 	}
 	index := last + 1
-	availableSlots := uint64(4096) - min(uint64(4096), uint64(r.timers.count())+r.reserved)
+	availableSlots := uint64(maxTimerEntries) - min(uint64(maxTimerEntries), r.timers.leaseCount()+r.reserved)
 	if availableSlots == 0 || r.options.AdmissionLimits == nil && (len(r.pending) >= 256 || r.batchPendingBytes >= maxPendingBatchFrameBytes) {
 		return apicontract.ClaimOutcome{}, false, false, ErrClaimOverloaded
 	}
@@ -429,8 +429,8 @@ func (r *Runner) tryClaimWaiter(w *claimWaiter) (apicontract.ClaimOutcome, bool,
 		return apicontract.ClaimOutcome{}, false, false, errors.Join(ErrNotAdmitted, err)
 	}
 	frameBytes := uint64(len(data))
-	usedSlots := uint64(r.timers.count()) + min(r.reserved, uint64(4096))
-	if frameBytes > maxPendingBatchFrameBytes || usedSlots > 4096 || uint64(prefix) > 4096-usedSlots {
+	usedSlots := r.timers.leaseCount() + min(r.reserved, uint64(maxTimerEntries))
+	if frameBytes > maxPendingBatchFrameBytes || usedSlots > maxTimerEntries || uint64(prefix) > maxTimerEntries-usedSlots {
 		clearClaimDeliveryData(deliveries)
 		return apicontract.ClaimOutcome{}, false, true, nil
 	}

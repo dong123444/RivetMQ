@@ -426,7 +426,7 @@ func writeActiveServiceMutation(tx *bolt.Tx, entries []activeServiceEntry) error
 	return nil
 }
 
-func validateServiceActiveIndex(tx *bolt.Tx, logical meta.StateMeta) error {
+func (p validationProgress) validateServiceActiveIndex(tx *bolt.Tx, logical meta.StateMeta) error {
 	rows, err := readActiveServices(tx)
 	if err != nil {
 		return err
@@ -441,7 +441,7 @@ func validateServiceActiveIndex(tx *bolt.Tx, logical meta.StateMeta) error {
 	}
 	v := &boltReadView{tx: tx, meta: logical}
 	// 恢复只逐行读取历史，内存跟随有界活动集而不是历史总量。
-	if err := tx.Bucket(bucketServiceLedgers).ForEach(func(k, _ []byte) error {
+	if err := p.forEach(tx.Bucket(bucketServiceLedgers), func(k, _ []byte) error {
 		id, err := serviceKeyFromBytes(k)
 		if err != nil {
 			return err

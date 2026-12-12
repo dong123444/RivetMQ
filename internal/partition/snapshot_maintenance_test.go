@@ -207,6 +207,68 @@ func snapshotManifestFiles(t *testing.T, dir string) ([]string, []string) {
 	return manifests, retired
 }
 
+func TestSnapshotRetirementExcludesExportsUntilReleased(t *testing.T) {
+	r, _, _, ctx, cancel := snapshotSingleNode(t, nil)
+	defer cancel()
+	defer func() {
+		if err := r.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	limits := DefaultSnapshotCandidateLimits()
+	snapshotCommit(t, r, ctx, runnerPublish())
+	old, err := r.CreateSnapshot(ctx, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotCommit(t, r, ctx, runnerPublish())
+	if _, err = r.CreateSnapshot(ctx, limits); err != nil {
+		t.Fatal(err)
+	}
+	r.snapshotRootsMu.Lock()
+	root := r.snapshotRoots[old.Generation]
+	r.snapshotRootsMu.Unlock()
+	if !r.reserveSnapshotRetirement(old.Generation, root) {
+		t.Fatal("无读取保护的旧代应允许登记退役")
+	}
+	if _, err = r.OpenSnapshotExport(ctx, old); !errors.Is(err, storage.ErrBodyCatalogHeld) {
+		t.Fatalf("退役期间不应发放新导出：%v", err)
+	}
+	if _, err = r.SnapshotManifest(ctx, old.Index); !errors.Is(err, storage.ErrBodyCatalogHeld) {
+		t.Fatalf("退役期间不应读取旧代：%v", err)
+	}
+	r.endSnapshotRetirement(old.Generation)
+	// 在登记成功后由正文保护拒绝退役，验证错误退出不遗留独占标记。
+	build, err := r.BeginSnapshotBuild(ctx, limits.State.Read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer build.Close()
+	if err = r.RetireSnapshotGeneration(ctx, old.Generation); !errors.Is(err, storage.ErrBodyCatalogHeld) {
+		t.Fatalf("构建中的正文保护失效：%v", err)
+	}
+	if err = build.Close(); err != nil {
+		t.Fatal(err)
+	}
+	export, err := r.OpenSnapshotExport(ctx, old)
+	if err != nil {
+		t.Fatalf("退役失败后读者未恢复：%v", err)
+	}
+	defer export.Close(ctx)
+	if err = r.RetireSnapshotGeneration(ctx, old.Generation); !errors.Is(err, storage.ErrBodyCatalogHeld) {
+		t.Fatalf("正在导出的旧代不应退休：%v", err)
+	}
+	if err = export.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.RetireSnapshotGeneration(ctx, old.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if snapshotRetireCount(r) != 1 {
+		t.Fatal("退役后仍持有旧代根")
+	}
+}
+
 // TestSnapshotRetireAnchoredGenerationsLive验证空闲退休仅移除早于锚点的旧代，
 // 物理删除其manifest/state，保留锚点代与共享正文，且rebuildSnapshotRoots重启可重建。
 func TestSnapshotRetireAnchoredGenerationsLive(t *testing.T) {

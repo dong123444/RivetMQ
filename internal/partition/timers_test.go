@@ -46,7 +46,7 @@ func applyCooldownCommand(t *testing.T, e *timerEngine, res *recoveryResources, 
 	}
 	cmd.QueueUID, cmd.PartitionUID = res.directory.Identity().Scope.QueueUID, res.directory.Identity().Scope.PartitionUID
 	source := *capabilityWALSource(capabilityWALInput(res.directory.Identity()))
-	if cmd.Kind == queue.CmdMarkRedriveEligible || cmd.Kind == queue.CmdPruneTerminalReceipts || cmd.Kind == queue.CmdPruneAuditRecords || cmd.Kind == queue.CmdPruneAdminActions {
+	if cmd.Kind == queue.CmdRetryReady || cmd.Kind == queue.CmdMarkRedriveEligible || cmd.Kind == queue.CmdPruneTerminalReceipts || cmd.Kind == queue.CmdPruneAuditRecords || cmd.Kind == queue.CmdPruneAdminActions {
 		source = queue.DataExecutionSource{SystemOperation: cmd.Kind}
 	}
 	out, err := res.state.ApplyCommand(raftpb.Entry{Index: meta.AppliedIndex + 1, Term: 1}, cmd, res.body, source)
@@ -663,6 +663,53 @@ func TestCooldownWindowIsBoundedWithoutTreatingDLQAsActiveCapacity(t *testing.T)
 	}
 }
 
+func TestRetryWindowDeletedCursorAndConservativeRefill(t *testing.T) {
+	e, res, clock := cooldownWindowFixture(t, nil)
+	const delay = 2 * time.Second
+	var ids []queue.EntryID
+	for range 3 {
+		id := applyCooldownCommand(t, e, res, runnerPublish()).EntryID
+		ids = append(ids, id)
+		applyCooldownCommand(t, e, res, queue.Command{Kind: queue.CmdClaim, EntryID: id, Claim: &queue.ClaimInput{ExpectedReadySequence: id.Position, TokenHash: queue.TokenHash{3}, LeaseDuration: queue.DefaultTaskPolicy(1).LeaseDuration}})
+		applyCooldownCommand(t, e, res, queue.Command{Kind: queue.CmdRetryableNACK, EntryID: id, NACK: &queue.NACKInput{TokenHash: queue.TokenHash{3}, ExpectedRevision: 1, RetryDelay: delay, NextRetryGeneration: 1}})
+	}
+	if page, more, err := res.state.RetryWindow(queue.EntryID{}, 2); err != nil || !more || len(page) != 2 || page[0].EntryID != ids[2] || page[1].EntryID != ids[1] {
+		t.Fatal("倒序首页不符", page, more, err)
+	}
+	if page, more, err := res.state.RetryWindow(ids[1], 1); err != nil || more || len(page) != 1 || page[0].EntryID != ids[0] {
+		t.Fatal("次页游标应排除自身", page, more, err)
+	}
+	// 已经开始计时的优先项轮到受保护位置时，沿用准确起点。
+	window := retryWindow{overflow: true}
+	window.start(e.retries.timers[ids[2]].effect, 0, false)
+	if err := window.refill(res.state, delay/2); err != nil {
+		t.Fatal(err)
+	}
+	if timer := window.timers[ids[2]]; timer == nil || timer.index != -1 || timer.deadline != uint64(delay) || len(window.replaceable) != 0 {
+		t.Fatal("轮转没有保留原计时或仍能被新任务换出", timer)
+	}
+	clock.tick.Store(int64(delay))
+	applyCooldownCommand(t, e, res, queue.Command{Kind: queue.CmdRetryReady, EntryID: ids[1], RetryReady: &queue.RetryReadyInput{ExpectedRetryGeneration: 1}})
+	if page, more, err := res.state.RetryWindow(ids[1], 1); err != nil || more || len(page) != 1 || page[0].EntryID != ids[0] {
+		t.Fatal("删除游标后漏项", page, more, err)
+	}
+	// 模拟页尾补入，之前已在窗口内的项保持原到期时间。
+	e.retries.remove(e.retries.timers[ids[0]])
+	e.retries.before, e.retries.overflow = ids[1], true
+	if due, err := e.due(1, 1); err != nil || len(due) != 1 || due[0].EntryID != ids[2] || e.count() != 2 || e.retries.before != (queue.EntryID{}) {
+		t.Fatal("补入后应只命中原窗口中已等待的任务", due, err)
+	}
+	applyCooldownCommand(t, e, res, queue.Command{Kind: queue.CmdRetryReady, EntryID: ids[2], RetryReady: &queue.RetryReadyInput{ExpectedRetryGeneration: 1}})
+	clock.tick.Add(int64(delay - 1))
+	if due, err := e.due(1, 1); err != nil || len(due) != 0 {
+		t.Fatal("补入后提前到期", due, err)
+	}
+	clock.tick.Add(1)
+	if due, err := e.due(1, 1); err != nil || len(due) != 1 || due[0].EntryID != ids[0] || due[0].RetryReady.ExpectedRetryGeneration != 1 {
+		t.Fatal("补入任务未按代次到期", due, err)
+	}
+}
+
 func TestApplyTimerCapacityFailureUsesSentinelAndIsAtomic(t *testing.T) {
 	clock := &testMonoClock{}
 	scope := logcodec.Scope{ClusterUID: "cluster", QueueUID: "queue", OwnerGroupUID: "owner", PartitionUID: "partition"}
@@ -671,9 +718,9 @@ func TestApplyTimerCapacityFailureUsesSentinelAndIsAtomic(t *testing.T) {
 	engine.cooldownObserver, _ = queue.NewWaitObserver(scope.OwnerGroupUID, 1)
 	for i := 1; i <= maxTimerEntries; i++ {
 		id := queue.EntryID{PartitionUID: scope.PartitionUID, Position: queue.Position{Index: uint64(i)}}
-		engine.active[id] = activeTimer{kind: queue.TimerStartRetry, id: id, generation: 1, retryGeneration: 1, started: 0, duration: time.Second}
+		engine.active[id] = leaseTimer{generation: 1, revision: 1, started: 0, duration: time.Second}
 	}
-	before := make(map[queue.EntryID]activeTimer, len(engine.active))
+	before := make(map[queue.EntryID]leaseTimer, len(engine.active))
 	for id, timer := range engine.active {
 		before[id] = timer
 	}

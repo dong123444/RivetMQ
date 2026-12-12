@@ -254,6 +254,42 @@ func TestMetaRaftCancellationOrCloseAtCompletionReturnsUnknown(t *testing.T) {
 	}
 }
 
+func TestMetaRecoveryWatchdogTracksCompletedWork(t *testing.T) {
+	limits := DefaultLimits()
+	limits.OperationTimeout = 250 * time.Millisecond
+	r := &Runner{options: Options{Limits: limits}, appliedIndex: 42}
+	err := r.guardProgress(metastore.FaultApply, "validate_recovery", func(advance func()) error {
+		for i := 0; i < 10; i++ {
+			time.Sleep(40 * time.Millisecond)
+			advance()
+		}
+		return nil
+	})
+	if err != nil || r.guardFault.Load() != nil {
+		t.Fatalf("持续取得进展的校验不应触发超时: %v", err)
+	}
+	corrupt := &metastore.Fault{Code: metastore.FaultCorrupt, Cause: errors.New("无效的历史记录")}
+	if err := r.guardProgress(metastore.FaultApply, "validate_recovery", func(advance func()) error {
+		advance()
+		return corrupt
+	}); err != corrupt {
+		t.Fatalf("实际校验错误被覆盖: %v", err)
+	}
+	release := make(chan struct{})
+	err = r.guardProgress(metastore.FaultApply, "validate_recovery", func(advance func()) error {
+		advance()
+		<-release
+		return nil
+	})
+	close(release)
+	r.ioWG.Wait()
+	var fault *metastore.Fault
+	if !errors.As(err, &fault) || fault.Code != metastore.FaultApply || fault.LastTrustedIndex != 42 ||
+		!strings.Contains(fault.Cause.Error(), "operation=validate_recovery") {
+		t.Fatalf("真正停止推进的校验应按应用停滞处理: %v", err)
+	}
+}
+
 func TestMetaRaftWatchdogDisablesServiceAndKeepsResourcesUntilIOExits(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

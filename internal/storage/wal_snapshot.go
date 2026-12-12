@@ -87,6 +87,8 @@ func (s *logStore) ReleaseLockTo(index uint64) error {
 	if !ok || w == nil || (reflect.ValueOf(w).Kind() == reflect.Pointer && reflect.ValueOf(w).IsNil()) || s.directory == nil {
 		return &Fault{Code: FaultUnsupported}
 	}
+	s.directory.walPrefixMu.Lock()
+	defer s.directory.walPrefixMu.Unlock()
 	names, err := walNamesMode(s.directory.WALDir(), true)
 	if err != nil {
 		return err

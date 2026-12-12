@@ -20,6 +20,176 @@ var (
 	retiredManifestPrefix = ".retired-"
 )
 
+// ResumeRetirements 仅供启动恢复使用。调用方已验证 WAL 锚点并重放至提交位置，
+// 尚未对外开放读者。只续做已提交的退休，不从文件名或时间推断无主文件。
+func (r *SnapshotRepository) ResumeRetirements(ctx context.Context, current walpb.Snapshot) (retErr error) {
+	if r == nil || r.directory == nil || ctx == nil {
+		return ErrSnapshotRetirementArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	anchor, err := canonicalSnapshotMarker(current)
+	if err != nil || anchor.Index == 0 {
+		return errors.Join(ErrSnapshotRetirementArgument, err)
+	}
+	d := r.directory
+	d.snapshotMu.Lock()
+	defer d.snapshotMu.Unlock()
+	lease, err := d.AcquireOperation()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if snapshotRepositoryUnknown(retErr) {
+			retErr = errors.Join(retErr, lease.Freeze(retErr))
+		} else {
+			retErr = errors.Join(retErr, lease.Close())
+		}
+	}()
+	entries, err := readSnapshotDir(r.manifests, r.limits.MaxGenerations*2+32, r.closeFile)
+	if err != nil {
+		return err
+	}
+	var markers []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, retiredManifestPrefix) && strings.HasSuffix(name, ".manifest") {
+			markers = append(markers, name)
+		}
+	}
+	if len(markers) == 0 {
+		return ctx.Err()
+	}
+	if err := r.verifyRetirementAnchor(ctx, anchor); err != nil {
+		return err
+	}
+	files, err := r.retiredFiles(ctx, anchor, markers)
+	if err != nil {
+		return err
+	}
+	// 已打开的导出持有目录操作租约。即使调用方误在运行期调用，也不能回收其文件。
+	d.mu.Lock()
+	held := d.operations != 1
+	d.mu.Unlock()
+	if held {
+		return ErrBodyCatalogHeld
+	}
+	// 先确认改名耐久。上次若在删除文件后、同步父目录前失败，仍须补齐屏障才能撤掉标记。
+	if err := retireError(snapshotFsyncDir(r.manifests)); err != nil {
+		return err
+	}
+	for _, path := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := retireError(durableRemoveFile(path)); err != nil {
+			return err
+		}
+	}
+	if err := retireError(errors.Join(snapshotFsyncDir(r.states), snapshotFsyncDir(r.bodies))); err != nil {
+		return err
+	}
+	for _, name := range markers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := retireError(durableRemoveFile(filepath.Join(r.manifests, name))); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// retiredFiles 在第一次删除前核对所有存活引用和待续清单。先列状态再列正文，
+// 保证任何中断后，只要旧状态仍存在，其整代就仍可完整校验。
+func (r *SnapshotRepository) retiredFiles(ctx context.Context, anchor walpb.Snapshot, markers []string) ([]string, error) {
+	candidates, err := r.candidates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inventory, err := r.InventoryBodies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bodies := make(map[[16]byte]SnapshotBody, len(inventory))
+	for _, b := range inventory {
+		bodies[b.SegmentID] = b
+	}
+	live := make(map[[16]byte]bool)
+	keys := make(map[string]bool)
+	generations := make(map[[16]byte]bool)
+	for _, candidate := range candidates {
+		m, err := DecodeSnapshotManifest(candidate.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		if generations[m.Generation] {
+			return nil, ErrSnapshotConflict
+		}
+		generations[m.Generation] = true
+		keys[candidate.LookupKey] = true
+		for _, b := range m.Bodies {
+			if bodies[b.SegmentID] != b {
+				return nil, ErrSnapshotConflict
+			}
+			live[b.SegmentID] = true
+		}
+	}
+	var files []string
+	orphan := make(map[[16]byte]bool)
+	for _, name := range markers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := readSnapshotBounded(filepath.Join(r.manifests, name), snapshotHeaderBytes+snapshotMaxPayload, r.closeFile)
+		if err != nil {
+			return nil, err
+		}
+		m, err := DecodeSnapshotManifest(data)
+		if err != nil {
+			return nil, errors.Join(ErrSnapshotRepositoryFormat, err)
+		}
+		key, err := SnapshotLookupKey(m.Scope, m.Index, m.Term, m.ConfState)
+		if err != nil || name != retiredManifestPrefix+key+".manifest" || m.Scope != r.directory.Identity().Scope ||
+			keys[key] || generations[m.Generation] || m.Term > anchor.Term {
+			return nil, errors.Join(ErrSnapshotConflict, err)
+		}
+		if m.Index >= anchor.Index {
+			return nil, ErrSnapshotRetirementCurrent
+		}
+		generations[m.Generation] = true
+		state := r.StatePath(m.Generation)
+		exists, err := snapshotPathExists(state)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			if _, err := r.readGenerationWithLease(ctx, m); err != nil {
+				return nil, err
+			}
+			files = append(files, state)
+		}
+		// 状态已删时可能只剩部分正文。仅处理描述符逐字节匹配且无存活引用的段。
+		for _, b := range m.Bodies {
+			actual, ok := bodies[b.SegmentID]
+			if !ok {
+				continue
+			}
+			if actual != b {
+				return nil, ErrSnapshotConflict
+			}
+			if !live[b.SegmentID] {
+				orphan[b.SegmentID] = true
+			}
+		}
+	}
+	for id := range orphan {
+		files = append(files, r.BodyPath(id))
+	}
+	return files, nil
+}
+
 // RetireGeneration不以普通unlink成功代替Windows耐久移除证明。
 func (r *SnapshotRepository) RetireGeneration(ctx context.Context, manifest SnapshotManifest, current walpb.Snapshot) error {
 	if r == nil || r.directory == nil || ctx == nil {
@@ -58,18 +228,7 @@ func (r *SnapshotRepository) RetireGeneration(ctx context.Context, manifest Snap
 		return retireError(err)
 	}
 	// 即使旧清单已消失，清理遗留文件前也要验证当前恢复锚点。
-	// 当前锚点latest必须完整验证；退休绝不破坏恢复锚点，纯marker或结构不能替代锚点事实。
-	latest, err := r.Lookup(ctx, anchor.Index, anchor.Term, *anchor.ConfState)
-	if err != nil {
-		return err
-	}
-	if latest == nil {
-		return ErrSnapshotMissing
-	}
-	if latest.Scope != canonical.Scope || latest.Index != anchor.Index || latest.Term != anchor.Term || latest.ConfState.Equivalent(*anchor.ConfState) != nil {
-		return ErrSnapshotConflict
-	}
-	if _, err := r.ReadGeneration(ctx, *latest); err != nil {
+	if err := r.verifyRetirementAnchor(ctx, anchor); err != nil {
 		return err
 	}
 	// live候选存在时再完整验证候选自身；已提交（仅retired存在）的重放路径不重复读取已退休候选。
@@ -82,6 +241,21 @@ func (r *SnapshotRepository) RetireGeneration(ctx context.Context, manifest Snap
 		return err
 	}
 	return r.retireGenerationFiles(ctx, defaultSnapshotRetirementOps(r), canonical, liveManifest, retiredManifest, liveExists, retiredExists)
+}
+
+func (r *SnapshotRepository) verifyRetirementAnchor(ctx context.Context, anchor walpb.Snapshot) error {
+	latest, err := r.Lookup(ctx, anchor.Index, anchor.Term, *anchor.ConfState)
+	if err != nil {
+		return err
+	}
+	if latest == nil {
+		return ErrSnapshotMissing
+	}
+	if latest.Scope != r.directory.Identity().Scope || latest.Index != anchor.Index || latest.Term != anchor.Term || latest.ConfState.Equivalent(*anchor.ConfState) != nil {
+		return ErrSnapshotConflict
+	}
+	_, err = r.ReadGeneration(ctx, *latest)
+	return err
 }
 
 // snapshotRetirementOps抽象退休管线的耐久原语，供真实实现与测试崩溃注入复用同一控制流。

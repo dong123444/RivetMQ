@@ -228,6 +228,35 @@ func TestSnapshotRecoveryMissingRetiredHistoryDoesNotBlockLatest(t *testing.T) {
 	cancel()
 }
 
+func TestSnapshotPublishCancellationAfterMarkerSyncStillCompacts(t *testing.T) {
+	var armed atomic.Bool
+	buildCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	r, _, _, ctx, cancel := snapshotSingleNode(t, func(point storage.Point) error {
+		if point == storage.AfterWALSync && armed.CompareAndSwap(true, false) {
+			stop()
+		}
+		return nil
+	})
+	defer cancel()
+	defer func() {
+		if err := r.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	first := snapshotCommit(t, r, ctx, runnerPublish())
+	armed.Store(true)
+	m, err := r.CreateSnapshot(buildCtx, DefaultSnapshotCandidateLimits())
+	if err != nil || buildCtx.Err() == nil || m.Index != first.EntryID.Position.Index {
+		t.Fatalf("锚点同步后取消仍应返回已发布结果：index=%d cancel=%v err=%v", m.Index, buildCtx.Err(), err)
+	}
+	start, err := r.memory.FirstIndex()
+	if err != nil || start != m.Index+1 || !r.Status().Enabled || r.catalog.Stats().Blocked {
+		t.Fatalf("锚点提交后未完成压缩或误停用副本：first=%d status=%+v err=%v", start, r.Status(), err)
+	}
+	snapshotCommit(t, r, ctx, runnerPublish())
+}
+
 func TestSnapshotPublishWALMarkerUnknownKeepsProtectionAndStopsGC(t *testing.T) {
 	if root := os.Getenv("RIVETMQ_UNKNOWN_MARKER_CHILD"); root != "" {
 		markerErr := errors.New("注入marker同步结果不明")

@@ -153,10 +153,19 @@ func recoverResources(dataDir string, id storage.Identity, hook storage.Hook, el
 	if meta.AppliedIndex != targetCommit {
 		return fail(&storage.Fault{Code: storage.FaultCorrupt, Path: directory.WALDir(), LastTrustedIndex: meta.AppliedIndex, Cause: fmt.Errorf("应用位置%d未达到commit %d", meta.AppliedIndex, targetCommit)})
 	}
+	// 确认整个已提交后缀可重放之后，才续办上次中断的退役。
+	if recovered.Anchor.Index != 0 {
+		if err = repo.ResumeRetirements(context.Background(), recovered.Anchor); err != nil {
+			return fail(err)
+		}
+	}
 	if err = rebuildSnapshotRoots(res, repo); err != nil {
 		return fail(err)
 	}
 	if err = res.catalog.CompleteRebuild(); err != nil {
+		return fail(err)
+	}
+	if err = storage.ReleasedWALPrefix(res.log).Reclaim(context.Background(), repo); err != nil {
 		return fail(err)
 	}
 	return res, nil

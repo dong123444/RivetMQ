@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"github.com/dong123444/RivetMQ/internal/storage"
 	"go.etcd.io/etcd/server/v3/storage/wal/walpb"
 	"go.etcd.io/raft/v3"
@@ -68,12 +69,10 @@ func (r *Runner) RetireSnapshotGeneration(ctx context.Context, generation [16]by
 	defer r.bodyStoreMu.RUnlock()
 	defer r.endSnapshotWorker()
 	manifest, anchor, root := request.manifest, request.snapshotManifest, request.root
-	r.snapshotRootsMu.Lock()
-	pinned := r.snapshotGenerationPins[generation] != 0
-	r.snapshotRootsMu.Unlock()
-	if pinned {
+	if !r.reserveSnapshotRetirement(generation, root) {
 		return storage.ErrBodyCatalogHeld
 	}
+	defer r.endSnapshotRetirement(generation)
 	if len(manifest.Bodies) == 0 {
 		r.snapshots.mu.Lock()
 		building := len(r.snapshots.builds) != 0
@@ -89,7 +88,38 @@ func (r *Runner) RetireSnapshotGeneration(ctx context.Context, generation [16]by
 	if err != nil {
 		return err
 	}
-	return repo.RetireGeneration(ctx, manifest, walpb.Snapshot{Index: anchor.Index, Term: anchor.Term, ConfState: &anchor.ConfState})
+	if err = repo.RetireGeneration(ctx, manifest, walpb.Snapshot{Index: anchor.Index, Term: anchor.Term, ConfState: &anchor.ConfState}); err != nil {
+		return err
+	}
+	// 文件删除与根释放共用 owner 捕获的 catalog 和 bodyStoreMu 读锁。
+	// 否则安装新快照可能在两步之间换掉根表，使清理操作落在新一轮运行上。
+	retired := r.retireSnapshotRoot(generation)
+	if retired != (storage.BodyProtection{}) {
+		return request.catalog.ReleaseGenerationRoot(retired)
+	}
+	return nil
+}
+
+// 与读者在同一短锁下互斥登记，避免检查后、文件删除前出现新的导出。
+// 负值只表示退役操作持有独占权，磁盘操作和等待 owner 均不持此锁。
+const snapshotRetirementReserved = -1
+
+func (r *Runner) reserveSnapshotRetirement(generation [16]byte, root storage.BodyProtection) bool {
+	r.snapshotRootsMu.Lock()
+	defer r.snapshotRootsMu.Unlock()
+	if current, ok := r.snapshotRoots[generation]; !ok || current != root || r.snapshotGenerationPins[generation] != 0 {
+		return false
+	}
+	r.snapshotGenerationPins[generation] = snapshotRetirementReserved
+	return true
+}
+
+func (r *Runner) endSnapshotRetirement(generation [16]byte) {
+	r.snapshotRootsMu.Lock()
+	defer r.snapshotRootsMu.Unlock()
+	if r.snapshotGenerationPins[generation] == snapshotRetirementReserved {
+		delete(r.snapshotGenerationPins, generation)
+	}
 }
 
 func (r *Runner) captureSnapshotRetirement(epoch uint64, generation [16]byte) ownerReply {
@@ -106,6 +136,9 @@ func (r *Runner) captureSnapshotRetirement(epoch uint64, generation [16]byte) ow
 	}
 	if marker.Index == 0 || marker.ConfState == nil {
 		return ownerReply{err: storage.ErrSnapshotMissing}
+	}
+	if manifest.Index >= marker.Index {
+		return ownerReply{err: storage.ErrSnapshotRetirementCurrent}
 	}
 	anchor := storage.SnapshotManifest{Scope: r.identity.Scope, Index: marker.Index, Term: marker.Term, ConfState: *marker.ConfState}
 	if !r.beginSnapshotWorker() {
