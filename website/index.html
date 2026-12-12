@@ -1,43 +1,46 @@
 <section class="hero" aria-labelledby="hero-title">
-  <div class="wrap hero-copy">
-    <div class="hero-intro">
-      <h1 id="hero-title">面向 Go 后端的<br>分布式任务队列</h1>
-      <p class="hero-description">把订单回调交给后台 Worker。客户接口暂时不可用，队列会按策略重试。想知道某笔订单有没有通知成功，可以按消息 ID 查到它的处理状态。</p>
-      <div class="actions">
-        <a class="button primary" href="/tutorials/#order-webhook">看订单 Webhook 示例</a>
-        <a class="source-link" href="/quickstart/">在本机运行</a>
-      </div>
-    </div>
-    <aside class="preview-notes" aria-labelledby="start-title">
-      <h2 id="start-title">获取 RivetMQ 源码</h2>
-      <p>下载 2.1 源码，解压后即可按快速开始在本机试跑。</p>
-      <a class="button primary" href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip">下载 2.1 源码 ZIP</a>
-      <p class="repo-address"><a href="https://github.com/dong123444/RivetMQ">在 GitHub 查看项目</a> · <a href="https://github.com/dong123444/RivetMQ/blob/V2.1/LICENSE">Apache 2.0</a></p>
-      <pre aria-label="Git 克隆命令"><code>git clone -b V2.1 --depth 1 https://github.com/dong123444/RivetMQ.git</code></pre>
-    </aside>
-  </div>
+  <div class="wrap hero-copy"><div class="hero-intro">
+<h1 id="hero-title">面向 Go 后端的<br>分布式任务队列</h1>
+<p class="hero-description">订单服务提交任务，Go Worker 发送 Webhook。对方返回 503 时，Worker 报告失败，队列按策略重试。次数耗尽后任务进入死信。你可以在保留期内核对每条任务的状态。</p>
+<div class="actions">
+  <a class="button primary" href="/quickstart/">在本机跑通一条任务</a>
+  <a class="source-link" href="/tutorials/#order-webhook">看 Webhook 示例 <b aria-hidden="true">→</b></a>
+</div>
+<div class="source-links"><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V{{VERSION}}.zip">↓ {{VERSION}} 源码 ZIP</a><span>·</span><a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/LICENSE">Apache 2.0</a><span>·</span>Windows / Linux</div></div>
+<div class="route-figure"><svg role="img" aria-label="Worker 按租约领取，成功时确认。暂时失败时按策略重试，次数耗尽后进死信。" viewBox="0 0 520 306" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<pattern id="hatch" patternUnits="userSpaceOnUse" width="6" height="6"><path stroke="#ad4128" stroke-opacity=".50" d="M0 6L6 0"/></pattern>
+<marker id="ack-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#252d2c"/></marker>
+<marker id="retry-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#a13d24"/></marker>
+<g id="task"><rect x="0" y="0" width="44" height="62" rx="3" fill="#faf9f5"/><path d="M10 18h24m-24 9h17m-17 9h21"/><circle cx="11" cy="50" r="2.6" fill="#252d2c"/></g>
+</defs>
+<g fill="none" stroke="#252d2c" stroke-width="1.8" stroke-linejoin="round">
+<path d="M110 110H204" marker-end="url(#ack-arrow)"/><path d="M300 110H339Q351 110 351 98V58Q351 45 364 45H437" marker-end="url(#ack-arrow)"/>
+<path d="M298 110H339Q351 110 351 122V191" stroke="#a13d24" marker-end="url(#retry-arrow)"/>
+<path d="M361 201H440" stroke="#a13d24" marker-end="url(#retry-arrow)"/>
+<path d="M351 211V246Q351 270 327 270H85Q61 270 61 246V196" stroke="#a13d24" marker-end="url(#retry-arrow)"/>
+<path d="M344 201l7 -7 7 7-7 7z" stroke="#a13d24" fill="#faf9f5"/>
+<use href="#task" x="14" y="79"/><use href="#task" x="31" y="79"/><use href="#task" x="48" y="79"/>
+<g stroke="#a13d24"><rect x="65" y="79" width="44" height="62" rx="3" fill="url(#hatch)"/><rect x="65" y="79" width="44" height="62" rx="3" fill="#f9eade" fill-opacity=".75"/><path d="M75 97h24m-24 9h17m-17 9h21"/><circle cx="76" cy="129" r="2.6" fill="#a13d24"/></g>
+<rect x="218" y="79" width="80" height="62" rx="5" fill="#e2e5dd"/><rect x="213" y="74" width="80" height="62" rx="5" fill="#faf9f5"/><rect x="216" y="77" width="74" height="56" rx="3" stroke-width="1" stroke-dasharray="2 3"/>
+<path d="M232 104l10-10m-10 10l10 10m21-20l10 10-10 10m-6-25l-8 30" stroke-width="3"/>
+<circle cx="470" cy="45" r="23" fill="#e4ebe2"/><path d="M459 45l8 8 15-17" stroke-width="3.2"/>
+<g stroke="#a13d24"><path d="M448 197l6-19h32l6 19v20h-44z" fill="url(#hatch)"/><path d="M448 196h13l3 7h12l3-7h13v21h-44z" fill="#faf9f5"/></g>
+</g>
+<g text-anchor="middle" fill="#202925" font-size="18" font-weight="650">
+<text x="61" y="175">任务队列</text><text x="255" y="175">Go Worker</text><text x="470" y="100">完成</text><text x="470" y="248">死信</text>
+<g font-weight="500" font-size="16.5"><text x="156" y="94">领取</text><text x="396" y="32" font-family="Consolas" font-size="19">ACK</text>
+<g fill="#993a20"><text x="389" y="152" font-family="Consolas" font-size="19">NACK</text><text x="401" y="187">次数耗尽</text>
+<rect x="122" y="251" width="171" height="38" fill="#faf9f5"/><text x="207" y="276" font-weight="600" font-size="18">按策略延迟重试</text></g></g>
+</g></svg></div></div>
 </section>
 
-<section class="section wrap" aria-labelledby="why-title">
-  <h2 id="why-title">交给队列之后，任务怎么处理？</h2>
-  <div class="advantages">
-    <article>
-      <h3>查清一条任务的去向</h3>
-      <p>发布超时，任务仍可能已经入队。SDK 返回 <code>UNKNOWN</code> 时，用原消息 ID 查找关联条目，再逐条核对状态。一次查不到，仍需继续核实。</p>
-      <a href="/docs/delivery/#resolve-unknown">发布超时后怎么查</a>
-    </article>
-    <article>
-      <h3>Worker 退出，任务可以重领</h3>
-      <p>Worker 领取任务时获得租约，长作业可以续租。进程意外退出后，租约到期，其他 Worker 可以重新领取。业务端用幂等键处理重复投递。</p>
-      <a href="/docs/delivery/#competing-consumers">领取、续租与确认</a>
-    </article>
-    <article>
-      <h3>用多个副本保存任务</h3>
-      <p>任务按分区持久化。配置三个 Raft 投票副本时，写入由多数派提交。节点重启后，通过快照和日志恢复分区状态。</p>
-      <a href="/docs/clustering/#replication-factor">三副本如何提交写入</a>
-    </article>
-  </div>
-  <p class="compare-link"><a href="/docs/concepts/#queue-comparison">和 RabbitMQ、Asynq、Kafka 怎么选？</a></p>
+<section class="answers-band" aria-labelledby="why-title">
+  <div class="questions wrap"><h2 id="why-title">任务交给队列后</h2><div class="answers">
+<article><h3>发布超时了，要重发吗？</h3><p>用发布时保存的目标分区和消息 ID 查询关联任务。一次查不到，还不能确定发布失败。</p><a href="/docs/delivery/#resolve-unknown">核查发布结果 →</a></article>
+<article><h3>Worker 中途退出怎么办？</h3><p>租约到期后，其他 Worker 可以重新领取。长任务可续租，业务端用幂等键防止重复处理。</p><a href="/docs/delivery/#competing-consumers">了解租约 →</a></article>
+<article><h3>一台机器停了会怎样？</h3><p>把三个投票副本分散到不同主机，多数派仍可互通时，分区可以选出新的 Leader。</p><a href="/docs/clustering/#replication-factor">查看部署条件 →</a></article>
+</div></div>
 </section>
 
 <section class="section wrap split-section" aria-labelledby="use-title">
@@ -45,7 +48,7 @@
   <div class="use-list">
     <article class="use-case">
       <h3>异步投递 Webhook</h3>
-      <p>订单已付款，客户的回调接口却返回了 503。让 Worker 按策略重试，耗尽次数后进入死信，方便客户恢复服务后核查和补发。<a href="/tutorials/#order-webhook">运行订单示例</a></p>
+      <p>订单已付款，客户的回调接口却返回了 503。Worker 报告失败后，队列会按策略重试。核对任务状态和对方回执后，再决定是否补发。<a href="/tutorials/#order-webhook">运行订单示例</a></p>
     </article>
     <article class="use-case">
       <h3>生成报表</h3>
@@ -61,9 +64,9 @@
 <section class="section wrap split-section" aria-labelledby="try-title">
   <h2 id="try-title">自己部署试用</h2>
   <div class="try-project">
-    <p>RivetMQ 由个人开发维护。官网和项目演示共用一台配置有限的服务器，建议在自己的电脑或服务器上部署试用，压测也请使用自己的实例。</p>
-    <p>下载源码后，可以在 Windows amd64（NTFS）或 Linux amd64（ext4）上用 Go 1.26.4 验证发布、领取和确认。</p>
-    <a href="/quickstart/#first-task">运行第一条任务</a> · <a href="/community/#report">联系维护者</a>
+    <p>RivetMQ 由个人开发维护。项目服务器资源有限，请在自己的电脑或服务器上试用和压测。</p>
+    <p>使用 Go 1.26.4，在 Windows amd64（NTFS）或 Linux amd64（ext4）上运行本机示例。任务至少投递一次，业务处理需要幂等。</p>
+    <a href="/quickstart/">快速开始</a> · <a href="/docs/concepts/#queue-comparison">与 RabbitMQ、Asynq 和 Kafka 对比</a> · <a href="/community/#report">反馈问题</a>
   </div>
 </section>
 

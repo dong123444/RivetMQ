@@ -1,7 +1,9 @@
-<p>Go SDK 包路径为 <code>github.com/dong123444/RivetMQ/client</code>，提供 Producer、Consumer 和 Admin 接口。完整配置约束与结果语义见<a href="/docs/api/">gRPC API</a>。</p>
+<p>第一次使用时，先<a href="/quickstart/#first-task">跑通第一条任务</a>。接入已有集群时，导入 <code>github.com/dong123444/RivetMQ/client</code>。下文用 <code>client</code> 表示包名，<code>sdk</code> 表示创建好的客户端。</p>
 
-<h2 id="install-and-connect">连接配置</h2>
-<p>创建客户端需要集群 UID、至少一个 seed、API Key、TLS 根证书以及显式的并发与超时预算。API Key 应从应用秘密配置读取；不要关闭证书校验来绕过信任配置。</p>
+<h2 id="install-and-connect">连接已有集群</h2>
+<p>在自己的 Go 模块目录中获取与服务端对应的 SDK。</p>
+<pre><code class="language-sh">go get github.com/dong123444/RivetMQ/client@V{{VERSION}}</code></pre>
+<p>向管理员取得集群 UID、队列 UID、Client 和 Admin 地址、受信 CA 及 API Key。把地址和集群名替换为实际值，<code>roots</code> 是载入 CA 的证书池，<code>apiKey</code> 从密钥配置读取。以下并发数和超时仅作示例。</p>
 <pre><code class="language-go">sdk, err := client.New(client.Config{
     ClusterUID: "orders-prod",
     Seeds: []client.Endpoint{{
@@ -9,23 +11,101 @@
         Admin:  "https://mq.example.com:9444",
     }},
     APIKey: apiKey,
-    TLS: &amp;tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13},
-    MaxInflight: 8, ClaimSlots: 2, ExecutionSlots: 4,
-    RPCTimeout: 5 * time.Second,
+    TLS: &amp;tls.Config{
+        RootCAs: roots, MinVersion: tls.VersionTLS13,
+    },
+    MaxInflight:    8,
+    ClaimSlots:     2,
+    ExecutionSlots: 4,
+    RPCTimeout:       5 * time.Second,
     DiscoveryTimeout: 10 * time.Second,
-    ResolveTimeout: 20 * time.Second,
-})</code></pre>
-<p><code>client.New</code> 进行本地配置校验，不代表远端可达或凭据有效。使用独立有限 context 执行请求，并在退出前以有限期限调用 <code>Close</code>。</p>
+    ResolveTimeout:   20 * time.Second,
+})
+if err != nil {
+    return err
+}</code></pre>
+<p><code>client.New</code> 只做本地校验。用有期限的 <code>ctx</code> 调用 <code>sdk.Admin().DescribeQueue(ctx, queue)</code>，其中 <code>queue</code> 为 <code>client.QueueRef{UID: queueUID}</code>。确认返回的集群、队列和分区路由符合预期。发布、消费与查询分别需要相应权限。</p>
 
-<h2 id="producer">生产者</h2>
-<p><code>Producer().Publish(ctx, queue, message)</code> 发布单条消息。Message.ID 是应用提供的查询身份，同一个 ID 可以关联多条已发布消息，因此它不是自动去重键。批量发布最多接受 1024 条，SDK 按分区拆分 wire 批次，每个 wire 批次最多 32 条；应逐项处理批量结果。</p>
+<h2 id="producer">发布后保存哪些字段</h2>
+<p><code>sdk.Producer().Publish(ctx, queue, message)</code> 返回 <code>(client.Result, error)</code>。发送前记录 <code>Message.ID</code>、路由键和队列 UID。调用后即使有错误，也要检查 <a href="/docs/delivery/#publish-and-outcomes">Result.Outcome</a>。</p>
+<ul>
+  <li><strong>已确认入队</strong>　保存 <code>Result.Target</code> 和 <code>Result.Entry</code>。后者是 <code>client.EntryID</code>，可直接定位这一条任务。</li>
+  <li><strong>发布结果未知</strong>　保留原 <code>Result.Target</code> 和 <code>Message.ID</code>，按下方示例查关联条目。同一业务 ID 可能匹配多条任务。</li>
+</ul>
+<p><code>PublishBatch</code> 一次接受 1 至 1024 条输入。SDK 按分区和大小拆成多个请求，每个请求最多 32 条。用每项的 <code>InputIndex</code> 对应原输入，逐项检查 <code>Result</code> 和 <code>Err</code>，避免整批重发。</p>
 
-<h2 id="consumer">消费者与 Delivery</h2>
-<p><code>Consumer().Run(ctx, queue, handler)</code> 管理 Claim、续租和 handler 执行。handler 返回 nil 后 SDK ACK；普通错误触发可重试 NACK。需要明确处置时使用 <code>Delivery.Ack</code>、<code>Delivery.Nack</code>，或返回 <code>client.Permanent(err)</code> 将错误标记为永久失败。<code>Delivery.Message()</code> 返回消息副本，租约 token 由 Delivery 私有持有。</p>
-<p>Claim 响应未知时，SDK 不重发那次 Claim，也不将不确定的 Delivery 交给 handler。持续运行的 Consumer 后续可以发起新的独立 Claim。Renew 未知时 SDK 冻结原租约 fence，等待实际 Renew 调用结束并消解后再进行 NACK。</p>
+<h2 id="consumer">领取任务与确认处理结果</h2>
+<p><code>sdk.Consumer().Run(ctx, queue, handler)</code> 持续领取任务，并在处理期间尝试续租。用 <code>d.Message()</code> 取消息副本，用 <code>d.EntryID()</code>、<code>d.Generation()</code> 和 <code>d.DeliveryCount()</code> 记录这次处理的身份与次数。</p>
+<p>通常让 handler 返回 <code>nil</code>、普通错误或 <code>client.Permanent(err)</code>，由 SDK 尝试 ACK、可重试 NACK 或永久 NACK。错误文本可能作为 NACK 原因发出，请先脱敏。若续租结果未知，SDK 会先核实原租约版本。无法确认时，NACK 也可能返回 UNKNOWN。自动确认不会将逐条回执返回给 handler。需要直接检查回执时，可在 handler 内调用 <code>d.Ack(ctx)</code> 或 <code>d.Nack(ctx, disposition, reason)</code>，检查返回的 <code>Result</code> 和错误。见<a href="/docs/delivery/#competing-consumers">租约与确认</a>。</p>
 
-<h2 id="admin-and-unknown">管理接口与未知结果</h2>
-<p>Admin 提供发现、队列配置、任务查询、终态管理及凭据等接口。写入结果采用 <code>OutcomeNotSent</code>、<code>OutcomeKnownApplied</code>、<code>OutcomeKnownRejected</code> 和 <code>OutcomeUnknown</code>。发布结果未知时保留原 Message.ID；Meta 管理写可通过原 ActionID 调用 <code>GetOperation</code> 或 <code>GetMetaAction</code>，Data 管理写可查询 <code>GetAdminAction</code>。查询未命中时，继续保留原身份并核对业务记录。详见<a href="/tutorials/#resolve-unknown">核实 UNKNOWN</a>。</p>
+<h2 id="admin-and-unknown">按业务 ID 查一条或多条任务</h2>
+<p>已有入队回执时，直接调用 <code>sdk.Admin().GetTask(ctx, result.Target, client.ConsistencyLinearizable, result.Entry)</code>。先检查错误，再确认 <code>Outcome</code> 为 <code>QUERY_OUTCOME_OK</code> 且 <code>Task</code> 非空，最后读取 <code>Task.State</code>。</p>
+<p>发布返回 UNKNOWN 时，用新的、有期限的 <code>ctx</code>、原目标和原消息 ID 调用下面的 <code>Inspect(ctx, sdk, result.Target, "order-1042-webhook")</code>。查询需要目标队列的查看权限。<code>LookupMessageIDs</code> 每次只查一个分区，服务端要求 <code>Limit</code> 在 1 到 32 之间。</p>
+<pre><code class="language-go">package inspect
 
-<h2 id="limits-and-shutdown">资源限制与关闭</h2>
-<p>SDK 对最大并发、Claim 槽、handler 槽及 RPC 时长设有上限，配置超出范围会在本地校验阶段失败。处理函数应响应 context。取消或 Close 超时不会释放仍被运行中 handler 占用的执行槽；应用应自行跟踪 handler 的退出并给关闭流程预留时间。</p>
+import (
+    "context"
+    "fmt"
+
+    api "github.com/dong123444/RivetMQ/api/rivetmq/api/v1"
+    "github.com/dong123444/RivetMQ/client"
+)
+
+func Inspect(ctx context.Context, sdk *client.Client,
+    target client.QueueTarget, id string,
+) error {
+    admin := sdk.Admin()
+    mode := client.ConsistencyLinearizable
+    const ok = api.QueryOutcome_QUERY_OUTCOME_OK
+    req := client.PageRequest{Limit: 16}
+    found, missing := false, false
+    for {
+        page, err := admin.LookupMessageIDs(
+            ctx, target, mode, id, req,
+        )
+        if err != nil {
+            return fmt.Errorf("查关联条目失败: %w", err)
+        }
+        if page.Outcome != ok {
+            return fmt.Errorf("查关联条目: %v", page.Outcome)
+        }
+        for _, item := range page.Items {
+            found = true
+            q, err := admin.GetTask(
+                ctx, target, mode, item.Entry,
+            )
+            if err != nil {
+                return fmt.Errorf("%v: %w", item.Entry, err)
+            }
+            if q.Outcome == api.QueryOutcome_QUERY_OUTCOME_NOT_FOUND {
+                fmt.Printf("%v 当前未找到\n", item.Entry)
+                missing = true
+                continue
+            }
+            if q.Outcome != ok || q.Task == nil {
+                return fmt.Errorf("%v: %v", item.Entry, q.Outcome)
+            }
+            t := q.Task
+            fmt.Printf("%v %v 第 %d 代，已投递 %d 次\n",
+                t.Entry, t.State, t.Generation, t.DeliveryCount)
+        }
+        if !page.Page.HasMore {
+            break
+        }
+        if len(page.Page.Cursor) == 0 {
+            return fmt.Errorf("缺少下一页游标")
+        }
+        req.Cursor = page.Page.Cursor
+    }
+    if !found || missing {
+        return fmt.Errorf("仍有待核实的任务")
+    }
+    return nil
+}</code></pre>
+<p>函数逐条打印状态。返回 <code>nil</code> 表示这次找到了匹配项且逐条查询完成。要判断是否完成投递，仍需核对 <a href="/docs/troubleshooting/#order-webhook">任务状态与接收方记录</a>。中途出错时，已有输出可能只覆盖部分条目。</p>
+<p>示例使用 <code>ConsistencyLinearizable</code> 核查每次读取。<code>ConsistencyEventual</code> 允许读到较旧的状态。多页查询与逐条读取之间，任务仍可变化。若放置代次已过期、未命中或返回超出预算，按<a href="/docs/api/#query-boundaries">查询结果与范围</a>继续核查。单次未命中无法证明原发布未提交。</p>
+<p>管理操作结果未知时保留原 ActionID。Meta 管理操作查 <code>GetOperation</code> 或 <code>GetMetaAction</code>，分区上的管理操作查 <code>GetAdminAction</code>。详见<a href="/docs/delivery/#resolve-unknown">核实 UNKNOWN</a>。</p>
+
+<h2 id="limits-and-shutdown">并发限制与关闭</h2>
+<p><code>MaxInflight</code> 限制并发调用，<code>ClaimSlots</code> 限制并发领取，<code>ExecutionSlots</code> 限制并发处理。三者和超时均须显式填写正值，超过支持范围时 <code>client.New</code> 会报错。</p>
+<p>退出前停止发布和领取，让 handler 响应取消信号，再为 <code>sdk.Close(closeCtx)</code> 单独设置期限并检查错误。取消或关闭超时无法强制终止仍在运行的 handler，其执行槽要等处理函数退出才会释放。</p>

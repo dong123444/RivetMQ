@@ -1,9 +1,17 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +26,143 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// TestOrderWebhook 用临时 TLS 节点和回环 HTTP 接收端跑通订单投递，无需预先启动集群。
+func TestOrderWebhook(t *testing.T) {
+	f := newPublicRuntimeFixtureWithTimeout(t, 90*time.Second)
+	policy := queue.DefaultTaskPolicy(1)
+	policy.MaxDeliveryAttempts = 2 // 包含首次领取。
+	target := createPublicTestQueueWithPolicy(t, f, 1, policy)
+	ref := sdkclient.QueueRef{UID: target.GetQueueUid()}
+	sdk := newPublicOperationSDK(t, f)
+
+	const paid, unavailable = "order-1042-webhook", "order-1043-webhook"
+	bodies := map[string]string{
+		paid:        `{"order_id":"1042","event":"order.paid"}`,
+		unavailable: `{"order_id":"1043","event":"order.paid"}`,
+	}
+	// 仅在测试中用内存表模拟接收端的业务记录。生产中应原子地持久化幂等键与业务变更。
+	var receipts sync.Map
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("Idempotency-Key")
+		want, known := bodies[id]
+		body, err := io.ReadAll(io.LimitReader(r.Body, int64(len(want)+1)))
+		if err != nil || r.Method != http.MethodPost || !known || string(body) != want {
+			t.Error("接收端收到意外的请求、幂等键或订单正文")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if id == unavailable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// 模拟对方已记账，首次响应却是 503。重试命中同一条记录，直接返回成功。
+		if _, duplicate := receipts.LoadOrStore(id, want); !duplicate {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+	receiver.Client().Timeout = 5 * time.Second
+
+	// 由业务 Worker 发起 HTTP 请求。返回普通错误让 SDK 发送可重试 NACK，返回 nil 则 ACK。
+	var mu sync.Mutex
+	responses := make(map[string][]int)
+	worker := func(ctx context.Context, d *sdkclient.Delivery) error {
+		msg := d.Message()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, receiver.URL, bytes.NewReader(msg.Body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", msg.ContentType)
+		req.Header.Set("Idempotency-Key", msg.ID)
+		resp, err := receiver.Client().Do(req)
+		if err != nil {
+			t.Errorf("回环 HTTP 请求失败: %v", err)
+			return err
+		}
+		defer resp.Body.Close()
+		mu.Lock()
+		responses[msg.ID] = append(responses[msg.ID], resp.StatusCode)
+		mu.Unlock()
+		if resp.StatusCode != http.StatusOK {
+			t.Logf("%s attempt=%d HTTP=%d NACK", msg.ID, d.DeliveryCount(), resp.StatusCode)
+			return fmt.Errorf("Webhook 返回 HTTP %d", resp.StatusCode)
+		}
+		t.Logf("%s attempt=%d HTTP=%d ACK", msg.ID, d.DeliveryCount(), resp.StatusCode)
+		return nil
+	}
+	ctx, stop := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- sdk.Consumer().Run(ctx, ref, worker)
+	}()
+	defer func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Worker 退出失败: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("等待 Worker 退出超时")
+		}
+	}()
+
+	for _, tc := range []struct {
+		id       string
+		wantHTTP []int
+		want     sdkclient.TaskState
+	}{
+		{paid, []int{503, 200}, apiv1.TaskState_TASK_STATE_COMPLETED},
+		{unavailable, []int{503, 503}, apiv1.TaskState_TASK_STATE_DLQ},
+	} {
+		msg := sdkclient.Message{ID: tc.id, Body: []byte(bodies[tc.id]), ContentType: "application/json", ProducedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+		result, err := sdk.Producer().Publish(ctx, ref, msg)
+		if err != nil || result.Outcome != sdkclient.OutcomeKnownApplied {
+			t.Fatalf("%s 发布未获确认，停止且不盲目重投: outcome=%v err=%v", tc.id, result.Outcome, err)
+		}
+		// 本例在空队列中每个 ID 只发布一次，核对查到的唯一条目与发布回执一致。
+		page, err := sdk.Admin().LookupMessageIDs(ctx, result.Target, sdkclient.ConsistencyLinearizable, tc.id, sdkclient.PageRequest{Limit: 2})
+		if err != nil || page.Outcome != apiv1.QueryOutcome_QUERY_OUTCOME_OK || page.Page.HasMore || len(page.Items) != 1 ||
+			page.Items[0].Entry != result.Entry || page.Items[0].Metadata.MessageID != tc.id {
+			t.Fatalf("%s 无法核对发布条目: 命中数=%d err=%v", tc.id, len(page.Items), err)
+		}
+		for {
+			query, err := sdk.Admin().GetTask(ctx, result.Target, sdkclient.ConsistencyLinearizable, page.Items[0].Entry)
+			task := query.Task
+			if err != nil || query.Outcome != apiv1.QueryOutcome_QUERY_OUTCOME_OK || task == nil || task.Entry != result.Entry || task.Metadata.MessageID != tc.id {
+				t.Fatalf("%s 查询条目失败: outcome=%v err=%v", tc.id, query.Outcome, err)
+			}
+			if task.State == apiv1.TaskState_TASK_STATE_COMPLETED || task.State == apiv1.TaskState_TASK_STATE_DLQ {
+				if task.State != tc.want || task.DeliveryCount != policy.MaxDeliveryAttempts {
+					t.Fatalf("%s 状态或领取次数不符: %v deliveries=%d", tc.id, task.State, task.DeliveryCount)
+				}
+				t.Logf("%s LookupMessageIDs=%d GetTask=%s deliveries=%d", tc.id, len(page.Items), strings.TrimPrefix(task.State.String(), "TASK_STATE_"), task.DeliveryCount)
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatal("Worker 提前退出", err)
+			case <-ctx.Done():
+				t.Fatal("等待订单投递结果超时", tc.id, task.State, ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		mu.Lock()
+		got := slices.Clone(responses[tc.id])
+		mu.Unlock()
+		if !slices.Equal(got, tc.wantHTTP) {
+			t.Fatalf("%s HTTP 响应序列=%v，期望 %v", tc.id, got, tc.wantHTTP)
+		}
+		// 队列的 ACK 只说明 Worker 确认完成，接收端是否记账要单独核对。
+		if _, recorded := receipts.Load(tc.id); recorded != (tc.id == paid) {
+			t.Fatal("接收端业务记录与预期不符", tc.id)
+		}
+	}
+}
 
 func TestPublicEnrollmentSDKAdmission(t *testing.T) {
 	f := newPublicRuntimeFixture(t)

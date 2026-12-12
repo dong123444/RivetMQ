@@ -1,9 +1,15 @@
-<h2 id="current">RivetMQ 2.1</h2>
-<p>RivetMQ 2.1 提供节点程序、Go SDK、Client 和 Admin 接口，以及 Linux amd64 与 Windows amd64 的存储实现。试用指南使用 Go 1.26.4。</p>
-<p>启用快照维护后，分区空闲时会分批清理旧快照，每轮最多清理四份。即使没有新消息，下一轮也会继续处理积压的快照。</p>
-<p>清理中断后再次执行时，节点会先校验当前用于恢复的快照。若找不到这份快照或校验失败，节点会保留待清理的状态文件和消息正文。<a href="/docs/maintenance/#wal-and-snapshots">了解快照与恢复</a></p>
+<h2 id="current">RivetMQ {{VERSION}}</h2>
+<p>面向 Go 后端的分布式任务队列。提供节点程序、Go SDK，以及 Client 和 Admin 两组 gRPC 接口。</p>
+<ul>
+  <li><strong>本机试用</strong>　<a href="/quickstart/#first-task">运行订单 Webhook</a>，观察重试成功和次数耗尽两条路径，核对 HTTP 回执与队列状态。</li>
+  <li><strong>控制面</strong>　元数据写入在接纳之前计入每条日志的固定开销，避免临近容量上限时预检通过、持久化却超限。恢复时按日志变化累计字节，减少对已有条目的重复扫描。</li>
+  <li><strong>接入与运维</strong>　查看<a href="/docs/sdk/#admin-and-unknown">发布超时后的分区查询与分页</a>、<a href="/docs/configuration/#maintenance-options">快照维护参数</a>和<a href="/docs/maintenance/#capacity-planning">容量规划</a>。</li>
+</ul>
 <h2 id="source">获取源码</h2>
-<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip">下载 2.1 源码 ZIP</a>，或在<a href="https://github.com/dong123444/RivetMQ">GitHub</a>浏览项目源码。源码采用 <a href="https://github.com/dong123444/RivetMQ/blob/V2.1/LICENSE">Apache License 2.0</a>。ZIP 内含 Go 源码，运行需要本机 Go 工具链。</p>
-<p>拿到源码后，先按<a href="/quickstart/#first-task">快速开始</a>运行本机收发测试。反馈问题时请注明使用的 RivetMQ 版本和操作系统。</p>
+<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V{{VERSION}}.zip">下载 {{VERSION}} 源码 ZIP</a>，或在 <a href="https://github.com/dong123444/RivetMQ">GitHub</a> 浏览源码。许可证为 <a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/LICENSE">Apache License 2.0</a>。ZIP 内含 Go 源码，需要本机 Go 工具链。</p>
+<p>使用 Git 时，在一个空的工作目录中执行以下命令。</p>
+<pre><code class="language-sh">git clone -b V{{VERSION}} --depth 1 https://github.com/dong123444/RivetMQ.git
+cd RivetMQ</code></pre>
+<p>第一次使用请看<a href="/quickstart/">快速开始</a>。反馈时请附 RivetMQ 与 Go 版本以及运行平台。</p>
 <h2 id="compatibility">兼容性</h2>
-<p>Windows amd64 使用本地 NTFS，Linux amd64 使用本地 ext4。部署步骤见<a href="/docs/install/#platform-support">安装指南</a>。后续版本可能调整接口、配置和磁盘数据格式。更换版本前，请先在独立实例上验证启动、收发和数据恢复。</p>
+<p>本版示例使用 Go 1.26.4。Windows amd64 使用本地 NTFS，Linux amd64 使用本地 ext4，详见<a href="/docs/install/#platform-support">安装指南</a>。本次日志计量调整沿用原有 WAL 格式。升级前仍应保留备份，在隔离环境验证旧数据目录的启动、收发与恢复。参见<a href="/docs/maintenance/#upgrade-and-rollback">升级与回退</a>。</p>

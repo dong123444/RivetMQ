@@ -1,20 +1,30 @@
-<p>RivetMQ 把任务持久化到队列分区，并通过复制保存状态。应用负责定义任务内容、消费处理和业务幂等；Broker 负责接收发布、管理租约并记录处理结果。</p>
+<p>RivetMQ 是面向 Go 后端的分布式任务队列。订单服务发布 Webhook 任务后，Broker 持久化任务并管理租约。业务 Worker 发送 HTTP 请求，应用按订单事件核查队列状态与接收方记录。可以先<a href="/quickstart/#first-task">跑通第一条任务</a>，再试<a href="/tutorials/#order-webhook">订单 Webhook</a>。</p>
 
-<h2 id="task-lifecycle">任务生命周期</h2>
-<p>生产者发布消息后，Broker 为其分配 Entry 身份。消费者领取任务时获得有期限的租约。处理成功后 ACK；需要稍后再处理时 NACK；进程失联时，租约到期后任务可以再次领取。因此，同一任务可能被多次处理，业务写入应使用稳定的任务 ID 或业务幂等键。</p>
+<h2 id="task-lifecycle">一条任务如何流转</h2>
+<ol>
+  <li><strong>发布。</strong>订单服务把 <code>order-1042-webhook</code> 作为业务消息 ID。入队成功后，Broker 为这条任务分配 EntryID，等待 Worker 领取。</li>
+  <li><strong>领取。</strong>Worker 获得有期限的租约，处理期间可以续租。若 Worker 失联，租约到期后按投递策略重试或进入死信。</li>
+  <li><strong>处理。</strong>本例中，接收方返回 503 时 Worker 请求重试，返回 2xx 时 Worker 确认完成。Broker 接受 ACK 后任务标记为已完成。永久失败或最后一次投递失败会进入死信。</li>
+  <li><strong>核查。</strong>用 <code>GetTask</code> 查这一条任务。想知道接收方是否真的更新了订单，还需查对方的业务回执。详见<a href="/docs/troubleshooting/#order-webhook">订单 Webhook 排查</a>。</li>
+</ol>
 
-<h2 id="delivery-guarantee">投递语义</h2>
-<p>RivetMQ 提供至少一次投递语义。它不承诺 handler 只运行一次，也不承诺一次外部副作用与 ACK 构成跨系统原子事务。若付款、发邮件或写入另一个数据库后进程退出，任务可能再次出现；应用应在自己的业务存储中记录幂等结果。</p>
+<h2 id="delivery-guarantee">至少一次投递与业务幂等</h2>
+<p>接收方写完数据后，Worker 可能在 ACK 前退出。于是相同任务可能再执行一次。建议让一个幂等键只对应一次预期的业务操作，重试时沿用该键。比如同一订单的付款和退款应使用不同事件 ID。</p>
+<p>接收方应将幂等键与处理结果一并持久化，并能对重复请求返回已有结果。仅设置 HTTP 请求头无法保证去重。Worker 写本地数据库时，也要防止重复写入。详见<a href="/docs/delivery/#retry-and-dead-letter">失败重试与死信</a>。</p>
 
-<h2 id="queue-identity">队列身份</h2>
-<p>队列名称适合展示和发现，QueueUID 用于区分队列实体。删除后以相同名称重建的队列有新的身份。SDK 缓存已发现的 QueueUID；应用确认切换到新队列时，应明确更新配置或创建新的客户端实例。</p>
+<h2 id="queue-identity">用哪个 ID 查任务</h2>
+<dl class="reference-list">
+  <dt>QueueUID</dt><dd>队列实体的身份。名称用于展示和发现。若同名队列重建，使用原 QueueUID 核查历史任务，确认切换后再更新应用配置。</dd>
+  <dt>Message.ID</dt><dd>应用设置的业务 ID，方便关联订单、Worker 日志与任务。重复发布相同 ID 可能创建多条任务。</dd>
+  <dt>Result.Target</dt><dd>这次发布的目标，包括集群 UID、队列 UID、分区 UID 以及放置代次 <code>PlacementEpoch</code>。按业务 ID 查询时需要指定目标分区。</dd>
+  <dt>Result.Entry</dt><dd>确认入队后返回的 EntryID，由分区 UID 和日志位置组成。与目标一起保存，可直接定位一次入队生成的任务。</dd>
+</dl>
 
-<h2 id="write-evidence">写操作结果证据</h2>
-<p>SDK 将调用结果分为未发送、明确应用、明确拒绝和未知。收到完整且有效的业务回执才能归入后两种确定结果。请求发出后连接断开或响应超时，可能意味着服务端已经接纳请求，结果应视为 UNKNOWN。UNKNOWN 表示证据不足，不表示操作失败，也不是重试许可。</p>
-<p>发布结果未知时，使用原消息 ID 查询关联记录。暂时查不到记录不能证明原请求以后不会提交；不要立即换一个 ID 重投，否则可能产生重复任务。见<a href="/docs/delivery/">投递与故障处理</a>。</p>
+<h2 id="write-evidence">发布超时后如何判断</h2>
+<p>SDK 将发布结果分为未发送、已应用、明确拒绝和未知。响应超时可能发生在 Broker 提交之后。若返回 UNKNOWN，SDK 不会盲目重投。用原目标与消息 ID 查关联 EntryID，再逐条核查。一次未命中仍不能证明原请求未提交。参见<a href="/docs/delivery/#publish-and-outcomes">四种发布结果</a>和<a href="/docs/sdk/#admin-and-unknown">Go 查询示例</a>。</p>
 
-<h2 id="replication-and-readiness">复制与就绪</h2>
-<p>任务按分区持久化并通过 Raft 复制。节点恢复使用 WAL 和快照，详见<a href="/docs/clustering/">集群架构</a>与<a href="/docs/maintenance/">维护与恢复</a>。集群管理接口报告的节点或队列状态只能覆盖其各自范围。发布和领取是否成功仍由具体请求的授权、目标和分区执行条件决定。平台与部署边界见<a href="/releases/">版本与兼容性</a>。</p>
+<h2 id="replication-and-readiness">分区、复制与就绪</h2>
+<p>任务按分区持久化并通过 Raft 复制，节点用 WAL 和快照恢复。队列已创建、节点就绪时，目标分区仍可能在选举 Leader。发布与领取还需要相应权限和可用的目标分区。见<a href="/docs/clustering/">集群架构</a>、<a href="/docs/maintenance/">维护与恢复</a>和<a href="/releases/">版本与兼容性</a>。</p>
 
 <h2 id="queue-comparison">与常见消息和任务系统对照</h2>
 <p>评估 RivetMQ 时，可以先走一遍 <a href="/tutorials/#order-webhook">订单 Webhook 的处理流程</a>，看 Go Worker 的租约、续租、ACK/NACK 和单条任务结果核查是否符合业务要求。</p>

@@ -1,24 +1,38 @@
 <p>本页说明如何从源码构建并启动节点。首次体验可以先按<a href="/quickstart/">快速开始</a>运行本机收发测试。平台要求见<a href="/releases/">版本与兼容性</a>。</p>
 
 <h2 id="build-from-source">从源码构建</h2>
-<p>下面的命令适用于 Windows 11 / amd64 和 Go 1.26.4。于源码根目录使用 PowerShell 执行：</p>
+<p>使用 Go 1.26.4。Windows 11 / amd64 用户在源码根目录打开 PowerShell 执行以下命令。</p>
 <pre><code class="language-powershell">$env:GOTOOLCHAIN = 'local'
 New-Item -ItemType Directory -Force -Path '.temp/bin' | Out-Null
 go build -mod=readonly -p 1 -o .temp/bin/rivetmq-node.exe ./cmd/rivetmq-node</code></pre>
-<p>Linux amd64 在源码根目录构建：</p>
+<p>Linux amd64 用户在源码根目录执行以下命令。</p>
 <pre><code class="language-bash">mkdir -p .temp/bin
 CGO_ENABLED=0 go build -mod=readonly -o .temp/bin/rivetmq-node ./cmd/rivetmq-node</code></pre>
-<p>上述命令只构建 <code>rivetmq-node</code>。构建成功并不代表节点已初始化或其他操作系统已验证。更多开发环境与检查说明见<a href="/docs/">文档入口</a>。</p>
+<p>构建后继续准备节点身份和数据目录。需要检查开发环境时请看<a href="/docs/development/">项目开发指南</a>。</p>
 
 <h2 id="platform-support">Windows 与 Linux 的环境要求</h2>
 <p><strong>Windows amd64：</strong>使用本地 NTFS。在 Windows 11 上用 PowerShell 构建节点、运行收发测试。</p>
 <p><strong>Linux amd64：</strong>节点使用 Linux 原生文件锁和持久化接口。数据目录和集成测试临时目录应位于本地 ext4；使用 WSL2 时，请选发行版自己的 Linux 文件系统。构建命令见上文，收发测试见<a href="/quickstart/">快速开始</a>。</p>
 
+<h2 id="prepare-inputs">启动前准备</h2>
+<p>仅运行<a href="/quickstart/#first-task">本机示例</a>时，测试会自动准备所有输入。要让节点持续运行，先为自己的环境准备以下材料。源码 ZIP 不包含可直接使用的集群身份或私钥。</p>
+<ol>
+  <li>为集群、Meta 组和节点分配稳定 UID。确定 1 个或 3 个初始 Meta 成员、节点间通信地址和单独的数据目录。每个节点独占一个目录。单机体验和跨主机容错的区别见<a href="/docs/clustering/#replication-factor">副本与多数派</a>。</li>
+  <li>准备 CA 证书、每个节点独立的证书和私钥。证书要覆盖节点地址和对外公布的主机名，还需包含<a href="/docs/security/#transport-security">节点身份 URI</a>。把叶证书 DER 的 SHA-256 指纹写入对应的 peer。</li>
+  <li>每个节点创建自己的 <code>node-a-bootstrap.json</code> 等文件，按<a href="/docs/configuration/#bootstrap-fields">启动字段</a>填写本机信息。需要应用连接时配置 <code>public</code> 下的三个端点。节点间地址与客户端地址分开设置。</li>
+  <li>首次创建管理员时准备受保护的 <code>bootstrap-security.json</code>。顶层为 <code>credential</code> 和 <code>role</code>，保存凭据摘要和角色。Linux 下仅文件所有者可读写。输入结构见<a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/cmd/rivetmq-node/bootstrap_security.go">初始化文件定义</a>和<a href="https://github.com/dong123444/RivetMQ/blob/V{{VERSION}}/internal/meta/security.go">角色与凭据字段</a>。明文 API Key 由调用方单独保管。</li>
+</ol>
 <h2 id="start-and-stop">启动与停止</h2>
-<p>节点入口要求只读 bootstrap JSON 参数，位置参数和未知选项会被拒绝：</p>
-<pre><code class="language-powershell">.\.temp\bin\rivetmq-node.exe -bootstrap '.\node-a-bootstrap.json'</code></pre>
-<p>初始化全新集群的首个管理员时，可追加 <code>-bootstrap-security</code> 参数，指定包含凭据摘要和角色的 JSON 文件。Linux 上该文件只允许所有者访问。</p>
-<p>bootstrap 必须是 1 字节至 1 MiB 的普通文件，不能经过符号链接/reparse point；JSON 不接受重复或未知字段。启动后进程等待中断或 SIGTERM，再执行有 30 秒期限的关闭流程。请通过服务管理器或终端发送正常停止信号，不要把强制结束进程当作已验证的优雅停止方式。</p>
+<p>以下示例在源码根目录运行，文件名以节点 A 为例。首次初始化时让候选 Meta 节点使用相同的安全初始化内容，由当选的 Leader 提交。已有集群正常启动时省去 <code>-bootstrap-security</code> 参数及对应文件名。</p>
+<pre><code class="language-bash">./.temp/bin/rivetmq-node -bootstrap ./node-a-bootstrap.json -bootstrap-security ./bootstrap-security.json</code></pre>
+<pre><code class="language-powershell">&amp; ./.temp/bin/rivetmq-node.exe -bootstrap ./node-a-bootstrap.json -bootstrap-security ./bootstrap-security.json</code></pre>
+<p><code>node started</code> 表示进程已启动。首次初始化时在 Leader 上确认 <code>security bootstrap confirmed</code>。用 Ctrl+C 或 SIGTERM 请求停止，程序给关闭流程预留 30 秒。重启时继续使用相同节点身份和原数据目录。</p>
+<h2 id="verify-service">从节点就绪到业务可用</h2>
+<ol>
+  <li>在启用了公共 HTTP 端点的节点上，使用受信 CA 请求 <code>/healthz</code> 和 <code>/readyz</code>，检查进程和管理面就绪状态。详见<a href="/docs/observability/">监控与观测</a>。</li>
+  <li>用有权限的管理员调用 <code>DescribeCluster</code> 核对成员与地址。用 <code>CreateQueue</code> 指定队列、分区、副本放置和任务策略，保留管理操作的 ActionID。随后调用 <code>DescribeQueue</code>，检查每个目标分区是否已就绪。</li>
+  <li>为业务分配所需的最小权限，使用<a href="/docs/sdk/#install-and-connect">Go SDK</a>连接。发布一条测试任务、运行 Worker，再通过 <code>GetTask</code> 核对完成状态。重启后用同样的方法再验证一次。</li>
+</ol>
 
 <h2 id="troubleshoot-build">构建问题自查</h2>
 <ul>

@@ -916,25 +916,28 @@ func (r *Runner) readyWithinLogLimits(incoming []raftpb.Entry) bool {
 	if cut < first || cut > last+1 {
 		return false
 	}
-	count := uint64(cut-first) + uint64(len(incoming))
-	var bytes uint64
+	limits := r.options.Limits.Store
+	if cut-first+uint64(len(incoming)) > uint64(limits.MaxLogEntries) {
+		return false
+	}
+	var prefix []raftpb.Entry
 	if cut > first {
-		old, err := r.memory.Entries(first, cut, math.MaxUint64)
+		prefix, err = r.memory.Entries(first, cut, math.MaxUint64)
 		if err != nil {
 			return false
 		}
-		for _, entry := range old {
-			bytes += uint64(len(entry.Data))
+	}
+	// 高 term 覆盖未提交后缀时，只保留截断点之前的预算占用。
+	remaining := limits.MaxLogBytes
+	for _, entries := range [][]raftpb.Entry{prefix, incoming} {
+		for _, entry := range entries {
+			remaining -= metastore.LogEntryBytes(entry)
+			if remaining < 0 {
+				return false
+			}
 		}
 	}
-	for _, entry := range incoming {
-		if math.MaxUint64-bytes < uint64(len(entry.Data)) {
-			return false
-		}
-		bytes += uint64(len(entry.Data))
-	}
-	limits := r.options.Limits.Store
-	return count <= uint64(limits.MaxLogEntries) && bytes <= uint64(limits.MaxLogBytes)
+	return true
 }
 
 func (r *Runner) proposeGenesis() {

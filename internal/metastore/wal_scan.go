@@ -32,6 +32,12 @@ type walSegment struct {
 	start    uint64
 }
 
+type walScanState struct {
+	*RecoveredLog
+	markerSeen bool
+	logBytes   int64
+}
+
 // scanWAL 只读验证完整WAL并返回提交及未提交事实。
 func scanWAL(directory *Directory) (RecoveredLog, error) {
 	if directory == nil {
@@ -68,7 +74,7 @@ func scanMetaWAL(path string, identity Identity, limits Limits) (recovered Recov
 	}
 	var previousCRC uint32
 	var totalRecoveryBytes int64
-	var markerSeen bool
+	state := walScanState{RecoveredLog: &recovered}
 	for i, segment := range segments {
 		if i == 0 && (segment.sequence != 0 || segment.start != 0) {
 			return recovered, &Fault{Code: FaultCorrupt, Path: path, Cause: errors.New("MetaRaft首个WAL段必须从零开始")}
@@ -82,7 +88,7 @@ func scanMetaWAL(path string, identity Identity, limits Limits) (recovered Recov
 			}
 		}
 		previousCRC, totalRecoveryBytes, err = scanWALSegment(filepath.Join(path, segment.name), previousCRC, i == 0,
-			metadata, identity, &recovered, &markerSeen, totalRecoveryBytes, limits)
+			metadata, identity, &state, totalRecoveryBytes, limits)
 		if err != nil {
 			var fault *Fault
 			if errors.As(err, &fault) {
@@ -91,7 +97,7 @@ func scanMetaWAL(path string, identity Identity, limits Limits) (recovered Recov
 			return recovered, &Fault{Code: FaultCorrupt, Path: path, LastTrustedIndex: recovered.HardState.Commit, Cause: err}
 		}
 	}
-	if !markerSeen {
+	if !state.markerSeen {
 		return recovered, &Fault{Code: FaultCorrupt, Path: path, Cause: errors.New("MetaRaft WAL缺少初始空Snapshot标记")}
 	}
 	if err := validateRecovered(identity, recovered, limits); err != nil {
@@ -141,7 +147,7 @@ func listWALSegments(path string, maxSegments int) ([]walSegment, error) {
 }
 
 func scanWALSegment(path string, previousCRC uint32, first bool, metadata []byte, identity Identity,
-	recovered *RecoveredLog, markerSeen *bool, totalRecoveryBytes int64, limits Limits) (crcResult uint32, recoveryResult int64, resultErr error) {
+	recovered *walScanState, totalRecoveryBytes int64, limits Limits) (crcResult uint32, recoveryResult int64, resultErr error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, totalRecoveryBytes, &Fault{Code: FaultIO, Path: path, Cause: err}
@@ -226,10 +232,10 @@ func scanWALSegment(path string, previousCRC uint32, first bool, metadata []byte
 			if err := snapshot.Unmarshal(record.Data); err != nil {
 				return 0, totalRecoveryBytes, err
 			}
-			if snapshot.Index != 0 || snapshot.Term != 0 || snapshot.ConfState != nil || *markerSeen || !first || factSeen {
+			if snapshot.Index != 0 || snapshot.Term != 0 || snapshot.ConfState != nil || recovered.markerSeen || !first || factSeen {
 				return 0, totalRecoveryBytes, &Fault{Code: FaultUnsupported, Path: path, Cause: errors.New("MetaRaft不支持非初始Snapshot标记")}
 			}
-			*markerSeen = true
+			recovered.markerSeen = true
 		case wal.StateType:
 			factSeen = true
 			var state raftpb.HardState
@@ -250,10 +256,10 @@ func scanWALSegment(path string, previousCRC uint32, first bool, metadata []byte
 			if err := entry.Unmarshal(record.Data); err != nil {
 				return 0, totalRecoveryBytes, err
 			}
-			if err := applyEntryCandidate(identity, &recovered.Entries, recovered.HardState.Commit, entry); err != nil {
+			if err := recovered.applyEntryCandidate(identity, entry); err != nil {
 				return 0, totalRecoveryBytes, err
 			}
-			if len(recovered.Entries) > limits.MaxLogEntries || finalLogBytes(recovered.Entries) > limits.MaxLogBytes {
+			if len(recovered.Entries) > limits.MaxLogEntries || recovered.logBytes > limits.MaxLogBytes {
 				return 0, totalRecoveryBytes, &Fault{Code: FaultResource, Path: path, LastTrustedIndex: recovered.HardState.Commit, Cause: errors.New("MetaRaft恢复日志超过资源限制")}
 			}
 		default:
@@ -286,33 +292,36 @@ func ensureZeroTail(file *os.File, offset, size int64) error {
 	return nil
 }
 
-func applyEntryCandidate(identity Identity, entries *[]raftpb.Entry, commit uint64, entry raftpb.Entry) error {
+func (s *walScanState) applyEntryCandidate(identity Identity, entry raftpb.Entry) error {
 	if entry.Index == 0 || entry.Term == 0 {
 		return errors.New("MetaRaft日志条目index和term必须非零")
 	}
-	if entry.Index > uint64(len(*entries))+1 {
+	if entry.Index > uint64(len(s.Entries))+1 {
 		return errors.New("MetaRaft日志条目索引存在缺口")
 	}
 	if err := validateMetaEntry(identity, entry); err != nil {
 		return err
 	}
-	if entry.Index <= uint64(len(*entries)) {
-		old := (*entries)[entry.Index-1]
+	if entry.Index <= uint64(len(s.Entries)) {
+		old := s.Entries[entry.Index-1]
 		if reflect.DeepEqual(old, entry) {
 			return nil
 		}
-		if entry.Index <= commit {
+		if entry.Index <= s.HardState.Commit {
 			return errors.New("MetaRaft已提交日志前缀不能被覆盖")
 		}
 		if entry.Term <= old.Term {
 			return errors.New("MetaRaft未提交日志覆盖必须提升term")
 		}
-		*entries = (*entries)[:entry.Index-1]
+		// 只扣除被覆盖的后缀，顺序追加时无需反复扫描整个前缀。
+		s.logBytes -= finalLogBytes(s.Entries[entry.Index-1:])
+		s.Entries = s.Entries[:entry.Index-1]
 	}
-	if len(*entries) > 0 && entry.Term < (*entries)[len(*entries)-1].Term {
+	if len(s.Entries) > 0 && entry.Term < s.Entries[len(s.Entries)-1].Term {
 		return errors.New("MetaRaft日志term发生回退")
 	}
-	*entries = append(*entries, cloneEntries([]raftpb.Entry{entry})[0])
+	s.Entries = append(s.Entries, cloneEntries([]raftpb.Entry{entry})[0])
+	s.logBytes += LogEntryBytes(entry)
 	return nil
 }
 
@@ -412,7 +421,7 @@ func validateRecovered(identity Identity, recovered RecoveredLog, limits Limits)
 func finalLogBytes(entries []raftpb.Entry) int64 {
 	var total int64
 	for _, entry := range entries {
-		total += int64(len(entry.Data)) + 32
+		total += LogEntryBytes(entry)
 	}
 	return total
 }

@@ -1,17 +1,37 @@
-<p>排障时先区分进程、控制面、数据分区和客户端四个层面。对写入结果 UNKNOWN，保留原 ActionID 或消息身份并查询，不要盲目重复写操作。接口语义见<a href="/docs/">文档索引</a>，部署步骤见<a href="/quickstart/">快速开始</a>。</p>
+<p>只想核对一条任务时，直接看<a href="#order-webhook">订单 Webhook 排查步骤</a>。若整个队列都收不到任务，先检查连接与分区路由。可用<a href="/quickstart/#first-task">第一条任务</a>验证本地示例，再对照实际集群配置。</p>
+
 <h2 id="connection-and-auth">连接、TLS 与认证失败</h2>
-<p>确认客户端使用发现返回的 Client/Admin 端点，服务证书 SAN 覆盖公布主机名且证书链受信。检查三个公共 listener 和节点间 RaftPlane 是否配置为各自正确的地址。认证失败时核对 Key 是否有效；权限拒绝时核对角色是否包含该方法所需权限。不要以关闭 TLS 校验或扩大权限作为首个排障动作。</p>
-<p>如果刚执行凭据或角色变更，使用原 ActionID 查询 enforcement 进度。PENDING 表示仍存在目标缺失；FENCED 表示旧代目标经围栏并完成 quorum 读取证明；STOPPED 表示实例提交真实停服事实。超时或客户端断连不等于变更失败或成功。</p>
-<h2 id="readiness-and-routing">未就绪或没有路由</h2>
-<p><code>/readyz</code> 检查节点管理启动登记、安装事实和 Meta 就绪，不代表具体队列或分区可服务。若进程健康但没有业务路由，使用 Admin 查询队列放置、节点状态及分区状态，再核对 DATA 授权、端点发现、实际 voter 配置和 quorum 观察。Controller-only 节点不处理消息。</p>
-<p>SDK 缓存路由失效时可重新发现拓扑；不要把暂时没有 Ready 分区解释为队列中没有任务。管理写入 UNKNOWN 时通过原 ActionID 查询操作进度。</p>
-<h2 id="backlog-and-retries">积压、重试与消息状态</h2>
-<p>积压可能来自消费者数量不足、handler 慢、租约续期/结算失败或分区路由不可用。先检查队列与分区状态、领取和 ACK/NACK 结果、deliveryCount 与错误日志。RivetMQ 提供至少一次投递，同一任务可能再次处理；消费者应实现业务幂等。SDK 对 UNKNOWN 发布不会自动重投。</p>
-<p>仪表板中的计数来自有限采集周期和已观测 Leader 样本。若指标缺失或过期，改用 Admin 的权威查询核实任务与审计状态。不要仅凭一条发布或 ACK applied 计数认定某个任务已完成。</p>
-<h2 id="order-webhook">订单 Webhook 重试、结算与核查</h2>
-<p>对订单 <code>order-1042</code> 的 Webhook 任务，业务消息 ID 为 <code>order-1042-webhook</code>。先确认 HTTP POST 是业务 Worker 发起，而非发布请求本身；记录接收方状态码、请求时间、Worker 日志和 deliveryCount。测试环境首次 503 应由 handler 返回普通错误，形成可重试 NACK；2xx 应返回 nil 并 ACK。检查队列策略的最大投递次数、延迟和终态行为，区分尚待重试与已进入死信。</p>
-<p>用原 Message.ID 调用 <code>LookupMessageIDs</code> 取得关联 EntryID，再用 <code>GetTask</code> 查询。等待重试可能看到 <code>TASK_STATE_RETRY_PENDING</code>，确认成功后为 <code>TASK_STATE_COMPLETED</code>，持续 503 且投递次数耗尽时为 <code>TASK_STATE_DLQ</code>。同时记录投递次数、handler 错误与 ACK/NACK 回执。HTTP 2xx 表示接收端返回成功，聚合的 ACK 指标也无法关联这条 Entry；用任务状态和业务侧记录一起核对。</p>
-<p>如果发布返回 <code>UNKNOWN</code>，SDK 不会自动重投。必须使用原业务消息 ID <code>order-1042-webhook</code> 查询关联 EntryID 并核对状态。查询暂未命中不证明原请求没有提交；保留该 ID，稍后再查，并按<a href="/docs/delivery/">投递与故障处理</a>中的不确定结果步骤处置。接收方需按幂等键去重，Worker 的本地副作用也需幂等。完整示例见<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>。</p>
+<ul>
+  <li><strong>连接失败。</strong>从应用所在网络分别检查 Client 和 Admin 地址。发现返回的地址也要可达。HTTP 探针和节点间 RaftPlane 使用各自的端点。</li>
+  <li><strong>TLS 校验失败。</strong>核对服务端证书 SAN 是否覆盖公布的主机名，客户端 CA 是否信任证书链。保留证书与主机名校验。</li>
+  <li><strong>认证或授权失败。</strong><code>Unauthenticated</code> 时核对 API Key，<code>PermissionDenied</code> 时核对方法和目标资源所需权限。可以发布的 Key 未必能查任务。</li>
+</ul>
+<p>凭据或角色刚变更时，用原 ActionID 查询 <code>GetEnforcementStatus</code>。PENDING 表示仍有目标未满足条件，FENCED 表示旧代目标已被隔离并取得多数派读取证明，STOPPED 表示实例已提交停服记录。仅靠超时无法判断变更结果。</p>
+
+<h2 id="readiness-and-routing">节点就绪却没有可用路由</h2>
+<p><code>/readyz</code> 覆盖节点启动登记、安装与 Meta 就绪情况。先用 <code>DescribeQueue</code> 查目标队列和分区，再用 <code>GetPartitionStatus</code>、<code>GetNodeStatus</code> 检查 Leader、实际投票成员、多数派与 DATA 授权。只承担 Controller 角色的节点不处理消息。</p>
+<p>发生副本替换或路由过期时，核对原队列和分区 UID 以及当前 <code>PlacementEpoch</code>。没有就绪路由时无法判断队列是否为空。按<a href="/docs/api/#query-boundaries">查询范围与结果</a>恢复读取，保留原发布记录。</p>
+
+<h2 id="backlog-and-retries">积压还是反复投递</h2>
+<p>抽取多条任务，用 <code>GetTask</code> 看状态和 <code>DeliveryCount</code>。大量任务持续可领取时，检查 Worker 是否运行、领取权限和执行槽。大量任务长期处于租约中时，检查 handler 耗时、下游超时和续租。投递次数增长时，检查 NACK 原因、租约到期与 ACK 结果。</p>
+<p>仪表板只覆盖采集到的时间段与 Leader 样本。用它定位异常时段，再用具体 Entry 和 Worker 日志对账。聚合 ACK 数无法证明某一条任务完成。</p>
+
+<h2 id="order-webhook">订单 Webhook 返回 503 后发生了什么</h2>
+<p>按<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>运行测试。记录消息 ID <code>order-1042-webhook</code>、发布目标、请求时间、HTTP 状态码和 Worker 日志。HTTP 请求由业务 Worker 发起。</p>
+<ol>
+  <li><strong>定位条目。</strong>已知发布回执时，用 <code>Result.Target</code> 和 <code>Result.Entry</code> 调用 <code>GetTask</code>。发布返回 UNKNOWN 时，按原目标和 <code>Message.ID</code> 分页调用 <code>LookupMessageIDs</code>，再逐条查状态。见 <a href="/docs/sdk/#admin-and-unknown">Go 查询示例</a>。</li>
+  <li><strong>核对投递。</strong>对齐 <code>EntryID</code>、<code>Generation</code> 和 <code>DeliveryCount</code>。503 时 handler 返回普通错误，SDK 尝试可重试 NACK。检查任务投递上限和重试延迟，按下表判断当前进度。</li>
+  <li><strong>核对外部结果。</strong>收到 HTTP 2xx 后，handler 返回 <code>nil</code>，SDK 尝试 ACK。若随后又收到相同请求，核对 ACK 是否生效、租约是否到期、同一业务 ID 是否对应多条 Entry。用接收方保存的幂等键与业务结果确认实际影响。</li>
+</ol>
+<dl class="reference-list">
+  <dt>AVAILABLE / LEASED</dt><dd>可领取或正在租约中。结合投递次数确认是否已经重新领取。</dd>
+  <dt>RETRY_PENDING</dt><dd>任务等待重试。等待结束后再查，短暂的中间状态可能在两次查询之间已经过去。</dd>
+  <dt>COMPLETED</dt><dd>Broker 已接受 ACK。若对方说没收到，核对接收方请求日志、业务记录和 Worker 判定成功的条件。</dd>
+  <dt>DLQ</dt><dd>任务已进入死信。检查是否持续 503 耗尽投递次数，或发生永久 NACK。修复后评估<a href="/docs/delivery/#retry-and-dead-letter">重新投递</a>是否会重复产生业务效果。</dd>
+  <dt>DISCARDED</dt><dd>死信已被丢弃。通过 <code>ListAudit</code> 核查管理操作及原因。</dd>
+</dl>
+<p>以上名称省略了协议前缀 <code>TASK_STATE_</code>。若查询失败、结果为空或任务已清理，保留原 ID 与目标，稍后再查并核对业务留档。SDK 不会自动重投 UNKNOWN 发布，一次未命中仍不能证明原请求未提交。详见<a href="/docs/delivery/#resolve-unknown">核实 UNKNOWN</a>。</p>
+
 <h2 id="replica-lag">副本落后或替换停滞</h2>
 <p>分别比较分区的提交位置、应用位置和副本状态，并确认目标的实际 voter/learner 身份。learner 追赶未完成时，RF3 替换不会进入正式切换；旧节点离线可能使切换后清理停留在等待本机封口阶段。用原替换 ActionID 查询阶段，并确认多数派仍可达。不要手工删除旧副本数据或提升 learner。</p>
 <h2 id="diagnostic-checklist">可核查检查项</h2>

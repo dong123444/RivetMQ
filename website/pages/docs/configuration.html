@@ -1,7 +1,7 @@
-<p>节点入口使用本机只读 bootstrap JSON 描述。这里记录当前源码接受的字段结构和校验边界；它不是一份可直接启动的集群配置。完整初始化涉及集群身份、证书、成员地址和独立数据目录，按<a href="/quickstart/">本机演示</a>了解流程，并先阅读<a href="/docs/">其他文档</a>。不要将占位片段直接用于生产。</p>
+<p>每个节点从独立的只读 bootstrap JSON 加载身份、证书、成员地址和数据目录。本页给出字段与局部示例。先看<a href="/docs/install/">安装部署</a>准备输入，只想体验任务收发时可直接<a href="/quickstart/">运行本机示例</a>。</p>
 
 <h2 id="bootstrap-fields">Bootstrap 字段</h2>
-<p>顶层字段使用精确的 snake_case 名称。当前解码器允许以下字段；除 <code>public</code> 外均为结构字段，不能假定省略后会自动生成有效身份或安全材料：</p>
+<p>顶层字段使用下列精确的 snake_case 名称。身份和证书需要自行准备。公共端点、快照维护和选举参数见下文。</p>
 <pre><code class="language-text">cluster_uid
 node_uid
 meta_group_uid
@@ -13,6 +13,9 @@ development_single_node
 development_single_host
 limits
 public
+snapshot_maintenance_interval
+snapshot_maintenance_threshold
+raft_election_tick
 ca_file
 certificate_file
 key_file</code></pre>
@@ -26,8 +29,8 @@ key_file</code></pre>
 <p><code>data_dir</code> 必须是规范的本地绝对路径，最多 120 个 UTF-16 单元，不能是 UNC 路径；源码还会预检快照安装临时路径长度。应为每个节点准备独立、持久且可写的数据根目录。bootstrap 校验发现目录中既有节点库存不匹配时会拒绝启动；不要通过删除目录来绕过错误。</p>
 <p><code>listen_address</code> 必须为 <code>host:port</code>，主机和端口不能为空，端口范围为 1–65535。Raft 节点间身份使用 mTLS；所有固定 peer 地址、SAN、证书和指纹必须对应同一可信成员关系。</p>
 
-<h2 id="public-listeners-and-tls">公共 Listener 与 TLS</h2>
-<p>公共 Client、Admin、HTTP listener 通过可选的 <code>public</code> 字段配置，各 listener 当前允许 <code>listen_address</code>、<code>advertise_endpoint</code> 和 <code>limits</code>。公共服务使用 TLS；Client/Admin 使用 API Key 与按操作授权。广告主机须可由客户端访问并出现在节点证书 SAN 中；各 bind 地址与广告地址须互异。完整字段语义和 SDK 连接方式见<a href="/docs/api/">公共 API 参考</a>。</p>
+<h2 id="public-listeners-and-tls">客户端、管理与 HTTP 端点</h2>
+<p>公共 Client、Admin、HTTP listener 通过可选的 <code>public</code> 字段配置，各 listener 当前允许 <code>listen_address</code>、<code>advertise_endpoint</code> 和 <code>limits</code>。<code>public</code> 还可配置 <a href="/docs/observability/">observability</a>。公共服务使用 TLS；Client/Admin 使用 API Key 与按操作授权。广告主机须可由客户端访问并出现在节点证书 SAN 中；各 bind 地址与广告地址须互异。完整字段语义和 SDK 连接方式见<a href="/docs/api/">公共 API 参考</a>。</p>
 <p>以下为已有 bootstrap 中的公共服务片段。回环地址适用于本地绑定；公示端点需要按证书 SAN 和客户端实际访问路径填写。</p>
 <pre><code class="language-json">{
   "public": {
@@ -38,8 +41,24 @@ key_file</code></pre>
 }</code></pre>
 <p>省略 <code>public</code> 时，节点不启用上述公共 listener。完整的 bootstrap 还需包含集群、节点身份、成员、数据目录与 PEM 路径。</p>
 
+<h2 id="maintenance-options">快照维护和选举超时</h2>
+<p>以下片段放在 bootstrap 顶层。示例把维护周期设为 12 秒，后续快照间隔设为 2048 条已应用日志，选举参数沿用默认值。它展示单位和写法，请根据实际负载调整。</p>
+<pre><code class="language-json">{
+  "snapshot_maintenance_interval": 12000000000,
+  "snapshot_maintenance_threshold": 2048,
+  "raft_election_tick": 0
+}</code></pre>
+<dl class="reference-list">
+  <dt><code>snapshot_maintenance_interval</code></dt>
+  <dd>JSON 整数，单位为纳秒。小于或等于 0 时关闭自动维护。正值不足 1 秒时使用 12 秒。请勿写成字符串 <code>"12s"</code>。</dd>
+  <dt><code>snapshot_maintenance_threshold</code></dt>
+  <dd>非负整数，0 关闭自动维护。必须同时提供正的周期和阈值。尚无快照时，应用位置超过 2048 后才有机会生成首份快照。之后比较当前应用位置与快照位置之差，达到阈值才有机会生成下一份。分区还需满足<a href="/docs/maintenance/#wal-and-snapshots">空闲与资源条件</a>。</dd>
+  <dt><code>raft_election_tick</code></dt>
+  <dd>同时作用于 Meta 和 Data。0 采用默认的 10 个 tick，显式设置范围为 3 至 200，每个 tick 为 100 毫秒。调大可能减少短暂抖动引起的选举，也会延长故障识别时间。实际选举耗时还受随机等待和集群状态影响。</dd>
+</dl>
+
 <h2 id="defaults-and-diagnostics">默认值与故障自查</h2>
-<p>bootstrap 的结构字段在当前解码路径中没有通用的配置文件模板或身份自动生成默认值；例如空/缺失成员信息会在校验阶段失败。可选 <code>public</code> 省略时不启用新增公共 listener。不要把零值 limits 理解为推荐容量；如需配置限额，应按源码对应字段与部署负载审查。</p>
+<p>集群身份、成员信息和证书需要显式提供。省略 <code>public</code> 时不启用公共端点。调整 <code>limits</code> 之前，请先核对实际负载、消息大小和并发需求。</p>
 <ul>
 <li>提示字段名无效：核对精确 snake_case 拼写，删除重复键和未支持字段。</li>
 <li>PEM 读取失败：从 bootstrap 文件所在目录核对相对路径，确认文件为普通文件、尺寸范围正确且未经过链接。</li>

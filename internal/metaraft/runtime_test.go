@@ -15,6 +15,7 @@ import (
 
 	"github.com/dong123444/RivetMQ/internal/meta"
 	"github.com/dong123444/RivetMQ/internal/metastore"
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 )
 
@@ -385,6 +386,37 @@ func TestMetaRaftPendingProposalCapacityRecoversAfterCancellation(t *testing.T) 
 	}
 }
 
+func TestMetaRaftReadyLogByteBoundary(t *testing.T) {
+	r := &Runner{memory: raft.NewMemoryStorage(), options: Options{Limits: DefaultLimits()}}
+	if err := r.memory.Append([]raftpb.Entry{
+		{Index: 1, Term: 1, Data: []byte("a")},
+		{Index: 2, Term: 1},
+		{Index: 3, Term: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		incoming []raftpb.Entry
+		bytes    int64
+	}{
+		{"append-empty", []raftpb.Entry{{Index: 4, Term: 2}}, 4*32 + 1},
+		{"replace-tail", []raftpb.Entry{{Index: 2, Term: 2, Data: []byte("bc")}}, 2*32 + 3},
+		{"replace-all", []raftpb.Entry{{Index: 1, Term: 2}, {Index: 2, Term: 2}}, 2 * 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r.options.Limits.Store.MaxLogBytes = tc.bytes
+			if !r.readyWithinLogLimits(tc.incoming) {
+				t.Fatal("恰好达到字节上限时应允许写入")
+			}
+			r.options.Limits.Store.MaxLogBytes--
+			if r.readyWithinLogLimits(tc.incoming) {
+				t.Fatal("超过 WAL 字节上限 1 字节仍通过预检")
+			}
+		})
+	}
+}
+
 func TestMetaRaftLogResourceGateRejectsBeforeAdmissionAndKeepsLocalReads(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -392,6 +424,8 @@ func TestMetaRaftLogResourceGateRejectsBeforeAdmissionAndKeepsLocalReads(t *test
 	}{
 		{name: "entry-count", limit: func(l *metastore.Limits) { l.MaxLogEntries = 7 }},
 		{name: "log-bytes", limit: func(l *metastore.Limits) { l.MaxLogBytes = 12000 }},
+		// 第二次提议的载荷总量仍能容纳，计入五条日志的固定开销后就会超限。
+		{name: "overhead", limit: func(l *metastore.Limits) { l.MaxLogBytes = 2180 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -445,6 +479,9 @@ func TestMetaRaftLogResourceGateRejectsBeforeAdmissionAndKeepsLocalReads(t *test
 			}
 			if !blocked || accepted == 0 {
 				t.Fatalf("未同时验证已接纳和资源拒绝: accepted=%d blocked=%v", accepted, blocked)
+			}
+			if test.name == "overhead" && accepted != 1 {
+				t.Fatalf("应在第二次提议时拒绝写入，实际已接纳 %d 次", accepted)
 			}
 			status := runner.Status()
 			if !status.Enabled || !status.ResourceBlocked || status.AppliedIndex < beforeReject {

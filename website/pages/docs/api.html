@@ -1,11 +1,14 @@
-<p>公共服务以 Protocol Buffers 定义并通过 gRPC 提供 Client 与 Admin API。正式契约位于 <code>api/rivetmq/api/v1/</code> 的 <code>client.proto</code> 和 <code>admin.proto</code>。公共 listener 的配置见<a href="/docs/configuration/#public-listeners-and-tls">配置参考</a>。</p>
+<p>RivetMQ 通过 gRPC 提供 Client 与 Admin 服务，协议见 <code>api/rivetmq/api/v1/</code> 下的 <code>client.proto</code>、<code>admin.proto</code> 和 <code>common.proto</code>。用 Go 接入可先看<a href="/docs/sdk/">客户端示例</a>。</p>
 
 <h2 id="services-and-auth">服务与认证</h2>
-<p>Client 服务处理发布、领取、ACK/NACK、续租和投递状态查询。Admin 服务覆盖队列管理、任务查询、死信操作及集群管理。请求使用 <code>Authorization: Bearer &lt;API Key&gt;</code>；客户端 metadata 不能改变服务端为方法指定的 DATA 或 MANAGEMENT 用途。未知方法会被拒绝。</p>
+<p>发布和领取任务使用 Client，查单条任务状态使用 Admin。向对应的 <a href="/docs/configuration/#public-listeners-and-tls">TLS 端点</a>发送请求，在 gRPC metadata 携带 <code>authorization: Bearer &lt;API Key&gt;</code>。服务端按方法选择 DATA 或 MANAGEMENT 用途。Admin 同时包含两类方法，调用方无法通过 metadata 切换用途。</p>
 
-<h2 id="results-and-status">业务结果与传输状态</h2>
-<p>RPC 状态码与业务结果是不同层次。认证失败可返回 Unauthenticated，权限拒绝可返回 PermissionDenied，服务未就绪可返回 Unavailable，容量不足可返回 ResourceExhausted。已经接纳的写请求若响应丢失，调用方仍可能无法确定业务结果；此时必须保留 UNKNOWN，不要只依据网络错误重投。</p>
-<p>SDK 的四种 Outcome 反映证据而非业务成功概率：NotSent 表示调用前失败，KnownApplied 与 KnownRejected 需要有效回执，Unknown 表示请求可能已经接纳或提交。详情及查证方式见<a href="/docs/delivery/">投递与故障处理</a>。</p>
+<h2 id="results-and-status">区分 RPC、写入和查询结果</h2>
+<ul>
+  <li><strong>RPC 状态。</strong><code>Unauthenticated</code> 检查凭据，<code>PermissionDenied</code> 检查授权，<code>Unavailable</code> 检查服务和路由，<code>ResourceExhausted</code> 检查容量与请求限制。RPC 成功后仍需检查业务结果。</li>
+  <li><strong>写入结果。</strong>Go SDK 将发布分类为未发送、已应用、明确拒绝或未知。请求发出后丢失响应时，可能已经提交。按<a href="/docs/delivery/#publish-and-outcomes">发布结果</a>决定是否重试。</li>
+  <li><strong>查询结果。</strong>先检查错误，再检查 <code>QueryOutcome</code>。只有成功读到任务后，才用 <code>TaskState</code> 判断处理进度。</li>
+</ul>
 
 <h2 id="core-methods">方法索引</h2>
 <table>
@@ -22,8 +25,22 @@
 </table>
 <p><code>GetOperation</code> 查询 Meta 管理动作的原始回执与当前进度。Data 管理动作使用 <code>GetAdminAction</code>。Go 方法的大小写可能与线上 RPC 不同，例如 Go 的 <code>Delivery.Ack</code> 对应协议的 <code>ACK</code>。</p>
 
-<h2 id="query-boundaries">查询边界</h2>
-<p>管理状态或运维摘要不等同于读取任务正文。队列处于 ACTIVE 或节点处于已登记状态，不保证每个分区已有完整 DATA 服务条件。查询暂未找到任务，也不能证明在途写操作稍后不会提交。API 只保证各方法定义的查询语义；除文档明确说明外，不应假设跨分区原子性、跨外部系统事务或自动去重。</p>
+<h2 id="query-boundaries">任务查询范围与结果</h2>
+<p><code>LookupMessageIDs</code> 和 <code>GetTask</code> 需要目标队列的查看权限，返回任务摘要，包括状态、投递次数、元数据与正文大小。正文由 Worker 领取时取得。可直接使用 <a href="/docs/sdk/#admin-and-unknown">Go 查询示例</a>。</p>
+<ol>
+  <li><strong>选择目标。</strong>优先使用发布返回的 <code>Result.Target</code>。若 <code>PlacementEpoch</code> 已过期，按原 QueueUID 调用 <code>DescribeQueue</code>，核对集群和原 PartitionUID，使用该分区当前的放置代次重新构造查询目标，从第一页重查。找不到原分区时保留待核实状态。</li>
+  <li><strong>选择一致性。</strong>对账时选择 <code>CONSISTENCY_LINEARIZABLE</code>，允许短暂滞后的观察可选择 <code>CONSISTENCY_EVENTUAL</code>。每次读取独立，不提供跨页或跨分区的统一快照。</li>
+  <li><strong>查询关联条目。</strong><code>LookupMessageIDs</code> 用一个消息 ID 查一个分区。每页 <code>limit</code> 为 1 至 32。只要 <code>has_more</code> 为真，就将返回的 <code>cursor</code> 原样带到下一页。仅凭本页条数不能判断是否结束。原分区未知时，对原队列的每个候选分区分别查询，分别记录未查完的范围。</li>
+  <li><strong>读取任务。</strong>已知 EntryID 可直接调用 <code>GetTask</code>。若从关联查询得到多个条目，逐一使用相应的 EntryID 和目标查询。一个分区的结果无法覆盖其他分区。</li>
+</ol>
+<p>先处理 RPC 或 SDK 错误，再判断响应里的 <code>QueryOutcome</code>。它和写入的 <code>Outcome</code> 含义不同。</p>
+<dl class="reference-list">
+  <dt>OK</dt><dd>查询成功。<code>LookupMessageIDs</code> 无匹配时返回空列表。<code>GetTask</code> 成功命中时返回任务摘要。</dd>
+  <dt>NOT_FOUND</dt><dd><code>GetTask</code> 当前未找到该 Entry。已完成、已丢弃的任务及其索引可在终态结果保留期后清理。</dd>
+  <dt>BUDGET_EXCEEDED</dt><dd>响应超出大小限制。记录 <code>required_bytes</code> 并检查请求与服务限制。这次查询未取得完整结果。</dd>
+  <dt>RESULT_NOT_RETAINED</dt><dd>适用于 <code>ListTerminal</code>、<code>ListAudit</code> 等按序号读取的历史记录。核对 <code>pruned_through</code>，更早历史需查应用留档。死信状态请直接查 <code>GetTask</code>。</dd>
+</dl>
+<p>即使线性一致查询也无法排除在途发布稍后提交。空列表、未找到、查询错误或过期路由均不能作为原发布未提交的证明。队列 ACTIVE 或节点已登记也不能证明每个分区都能提供服务。</p>
 
 <h2 id="schema-evolution">协议定义与生成文件</h2>
 <p>源码包含 <code>.proto</code> 定义和生成的 Go 文件。普通使用可依赖现有生成文件；修改协议时应按<a href="/docs/development/">开发指南</a>固定的工具链重新生成并检查差异。客户端与节点使用相同版本的协议定义。升级前请查看<a href="/releases/">版本与兼容性</a>。</p>

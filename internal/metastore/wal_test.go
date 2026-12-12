@@ -255,6 +255,48 @@ func TestMetaWALRecoveryLimitCountsPreallocatedSegmentBytes(t *testing.T) {
 	}
 }
 
+func TestMetaWALRecoveryByteLimitTracksHistoricalSuffix(t *testing.T) {
+	id := testMetaIdentity(1)
+	entries := append(metaWALBootstrapEntries(t, id), raftpb.Entry{Index: 2, Term: 1}, raftpb.Entry{Index: 3, Term: 1})
+	limits := DefaultLimits()
+	limits.MaxLogBytes = int64(len(entries[0].Data)) + 3*32
+	dir, err := OpenDirectory(t.TempDir(), id, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	log, _, err := OpenWAL(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if err := log.Persist(raftpb.HardState{Term: 1, Commit: 1}, entries); err != nil {
+		t.Fatal(err)
+	}
+	// 重复写入末条不增加占用，随后用一条高任期日志替换两条未提交日志。
+	if err := log.Persist(raftpb.HardState{}, entries[2:]); err != nil {
+		t.Fatal(err)
+	}
+	replacement := raftpb.Entry{Index: 2, Term: 2}
+	if err := log.Persist(raftpb.HardState{Term: 2, Commit: 2}, []raftpb.Entry{replacement}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := scanWAL(dir)
+	if err != nil || !reflect.DeepEqual(recovered.Entries, []raftpb.Entry{entries[0], replacement}) {
+		t.Fatalf("按峰值预算恢复被覆盖的后缀失败: %+v %v", recovered, err)
+	}
+	// 最终日志较短，仍须在历史峰值首次超限时拒绝恢复。
+	limits.MaxLogBytes--
+	_, err = scanMetaWAL(dir.WALDir(), id, limits)
+	var fault *Fault
+	if !errors.As(err, &fault) || fault.Code != FaultResource {
+		t.Fatalf("历史日志超过预算 1 字节应拒绝恢复: %v", err)
+	}
+}
+
 func TestMetaWALAllowsHigherTermUncommittedSuffixAndProtectsCommittedPrefix(t *testing.T) {
 	root := t.TempDir()
 	dir, err := OpenDirectory(root, testMetaIdentity(1))

@@ -320,6 +320,11 @@ func cloneEntries(entries []raftpb.Entry) []raftpb.Entry {
 	return cloned
 }
 
+// LogEntryBytes 返回单条日志占用的 MaxLogBytes 预算，空条目也计入固定开销。
+func LogEntryBytes(entry raftpb.Entry) int64 {
+	return int64(len(entry.Data)) + 32
+}
+
 type walPersistPlan struct {
 	keep   int
 	suffix []raftpb.Entry
@@ -374,7 +379,7 @@ func (s *walStore) planPersist(nextState raftpb.HardState, entries []raftpb.Entr
 			plan.suffix = plan.suffix[:suffixOffset]
 		}
 		plan.suffix = append(plan.suffix, entry)
-		plan.bytes += int64(len(entry.Data)) + 32
+		plan.bytes += LogEntryBytes(entry)
 	}
 	count := plan.keep + len(plan.suffix)
 	if nextState != (raftpb.HardState{}) {

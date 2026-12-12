@@ -1,22 +1,27 @@
-# RivetMQ 2.1
+# RivetMQ 2.2
 
 **官网** [https://mingxiangji.cn/](https://mingxiangji.cn/)
 
-面向 Go 后端的分布式任务队列。以订单 Webhook 为例，业务服务把通知入队，Worker 向客户接口发送请求。接口暂时返回 503 时，任务可以按策略重试。需要核查某笔订单时，应用可以从业务消息 ID 找到队列条目，查询处理结果。
+面向 Go 后端的分布式任务队列。以订单 Webhook 为例，业务服务把通知入队，Worker 向客户接口发送请求。接口暂时返回 503 时，任务可以按策略重试。保留期内可以按分区和业务消息 ID 查找条目，再用 EntryID 核对任务状态。接收方是否已记账，还要核对业务回执。
 
 [订单 Webhook 教程](https://mingxiangji.cn/tutorials/#order-webhook) · [Go SDK 文档](https://mingxiangji.cn/docs/sdk/) · [部署指南](#自己部署)
 
-RivetMQ 由个人开发维护。官网与演示集群共用一台配置有限的服务器，建议在自己的电脑或服务器上部署试用，并使用自己的实例进行压测。
+RivetMQ 由个人开发维护。项目服务器资源有限，请在自己的电脑或服务器上部署试用和压测。源码采用 [Apache License 2.0](LICENSE)。
 
 ## 在本机跑通一条任务
 
-[下载 2.1 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.1.zip) 并解压，或运行 `git clone -b V2.1 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证发布、消费与 ACK。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。
+[下载 2.2 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.2.zip) 并解压，或运行 `git clone -b V2.2 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证两笔订单的 Webhook 投递。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。若 WSL2 的 `/tmp` 为 tmpfs，先按[环境准备](https://mingxiangji.cn/quickstart/#prerequisites)设置 `TMPDIR`。
 
 ```sh
-go test -mod=readonly -count=1 -v -run '^TestPublicEnrollmentAutomaticService$' ./internal/node
+go test -mod=readonly -count=1 -v -run '^TestOrderWebhook$' ./internal/node
 ```
 
-看到 `SDK消息完成并排空 enrolled-data-message` 和 `PASS` 即可确认这条链路跑通。
+在 Raft 日志中找到以下结果和 `PASS`。第一次返回 503 的订单 1042 已被接收端记账，重试时通过幂等键避免重复记账。订单 1043 两次均返回 503，进入死信符合预期。
+
+```text
+order-1042-webhook LookupMessageIDs=1 GetTask=COMPLETED deliveries=2
+order-1043-webhook LookupMessageIDs=1 GetTask=DLQ deliveries=2
+```
 
 测试结束后临时节点会关闭。需要持续运行时，使用下文的集群部署步骤。[快速开始与常见问题](https://mingxiangji.cn/quickstart/)
 
@@ -24,10 +29,10 @@ go test -mod=readonly -count=1 -v -run '^TestPublicEnrollmentAutomaticService$' 
 
 向集群管理员获取集群 ID、可达的 Client 和 Admin TLS 地址、CA 证书、测试队列的 UID 及 API Key。下面的示例需要 `cluster.inspect`、目标队列的 `queue.inspect`、`queue.publish` 和 `queue.consume` 权限。
 
-在应用的 Go 模块中安装与 RivetMQ 2.1 对应的 SDK。
+在应用的 Go 模块中安装与 RivetMQ 2.2 对应的 SDK。
 
 ```sh
-go get github.com/dong123444/RivetMQ/client@V2.1
+go get github.com/dong123444/RivetMQ/client@V2.2
 ```
 
 用 `client.New` 配置 TLS、API Key、连接地址和请求期限。导入 `context`、`fmt` 和 SDK 包，将下面的代码放在返回 `error` 的函数中，使用已初始化的 `sdk` 和应用的 `ctx`。 [完整连接配置](docs/public-api.md)
@@ -39,6 +44,10 @@ result, err := sdk.Producer().Publish(ctx, queue, client.Message{
     ID:   messageID,
     Body: []byte("hello RivetMQ"),
 })
+if result.Outcome == client.OutcomeUnknown {
+    // 保存分区与消息 ID 用于查询，不自动重投。
+    return fmt.Errorf("发布待核查，分区 %s，消息 %s", result.Target.PartitionUID, messageID)
+}
 if err != nil {
     return err
 }
@@ -55,7 +64,7 @@ return sdk.Consumer().Run(ctx, queue, func(_ context.Context, delivery *client.D
 
 消费端会输出 `收到 rivetmq-hello-1 hello RivetMQ`。处理函数返回 `nil` 后，SDK 发送 ACK。消费循环持续运行，直到应用取消 `ctx`。
 
-至少一次投递意味着同一任务可能被重复处理，消费逻辑应保持幂等。发布返回 `OutcomeUnknown` 时，先用原消息 ID 核实，再按业务规则决定是否重投。 [投递语义与结果处理](docs/public-api.md)
+至少一次投递意味着同一任务可能被重复处理，消费逻辑应保持幂等。发布返回 `OutcomeUnknown` 时，保留原 `Result.Target` 与消息 ID，按游标查全匹配项并核对业务记录。一次未命中仍不足以排除已提交。[Go 查询示例](https://mingxiangji.cn/docs/sdk/#admin-and-unknown) · [投递语义与结果处理](docs/public-api.md)
 
 ## 自己部署
 

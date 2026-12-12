@@ -1,39 +1,54 @@
-<p>订单服务把 Webhook 投递写为一条任务。业务 Worker 在领取后发送 HTTP 请求，RivetMQ 保存任务、按策略安排重试并记录单条任务的状态。按<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>接入 Go SDK。</p>
+<p>订单服务把 <code>order-1042-webhook</code> 发布到队列，业务 Worker 领取后向接收方发出 HTTP POST。发布回执说明入队结果，HTTP 响应描述接收方的答复，任务状态记录 Broker 接受的处理结果。可跟随<a href="/tutorials/#order-webhook">订单 Webhook 教程</a>验证这三个环节。</p>
 
-<h2 id="publish-and-outcomes">发布与结果分类</h2>
-<p><code>Producer().Publish</code> 返回结果与错误。按 <code>Outcome</code> 判断调用方掌握的证据：<code>OutcomeKnownApplied</code> 是已验证的应用回执，<code>OutcomeKnownRejected</code> 是明确拒绝，<code>OutcomeNotSent</code> 表示本次 wire 调用尚未开始，<code>OutcomeUnknown</code> 表示结果不能确定。对 UNKNOWN 使用原 Message.ID 调用 <code>Admin.LookupMessageIDs</code> 查询；暂时未找到时继续核实，不能据此断言未提交。</p>
+<h2 id="publish-and-outcomes">发布后，下一步做什么</h2>
+<p><code>sdk.Producer().Publish(ctx, queue, message)</code> 返回 <code>result, err</code>。即使 <code>err != nil</code>，仍要按 <code>result.Outcome</code> 决定下一步。以下四个常量来自 <code>client</code> 包。</p>
+<dl class="reference-list">
+  <dt>OutcomeKnownApplied</dt><dd>SDK 已验证入队回执。保存 <code>result.Target</code> 和 <code>result.Entry</code>，用 <code>GetTask</code> 跟踪进度。无需再次发布。</dd>
+  <dt>OutcomeNotSent</dt><dd>本次发布请求尚未发出。检查参数、队列发现或超时设置。修正后可重试这次调用，先前仍有 UNKNOWN 的请求要单独核实。</dd>
+  <dt>OutcomeKnownRejected</dt><dd>本次发布被明确拒绝，或 SDK 发现目标分区未就绪。检查 <code>result.Code</code> 和错误。修正无效输入或权限问题，遇到临时限流则退避并限制重试次数。</dd>
+  <dt>OutcomeUnknown</dt><dd>请求可能已经提交，例如发出后响应超时或回执无法验证。SDK 不自动重投。保留 <code>result.Target</code> 和原 <code>Message.ID</code>，按下方步骤核实。</dd>
+</dl>
+<p>如果首次发布收到与原目标一致的 <code>NOT_LEADER</code> 回执，SDK 可刷新路由并重试一次。批量发布只重试符合条件的条目。不要仅凭超时或连接错误重发整批。</p>
 
-<h2 id="competing-consumers">竞争消费</h2>
-<p>多个 Consumer 可以针对同一队列运行。Worker 按租约领取任务，处理时间较长时可以续租，随后按结果发送 ACK 或 NACK。租约到期时，未确认任务可以重新投递。<code>Consumer().Run</code> 管理领取、续租和执行槽，handler 返回 nil 后 SDK 自动 ACK，返回普通错误后默认发送可重试 NACK。至少一次投递允许同一任务被执行多次，应用处理需要幂等。</p>
-<pre><code>err := client.Consumer().Run(ctx, sdk.QueueRef{UID: "orders"},
-    func(ctx context.Context, d *sdk.Delivery) error {
+<h2 id="competing-consumers">多个 Worker 如何领取和确认</h2>
+<p>多个 Worker 可同时消费同一队列。每次成功领取都会增加 <code>DeliveryCount</code> 并取得有期限的租约。<code>sdk.Consumer().Run</code> 在 handler 运行期间尝试续租。业务调用应使用传入的 <code>ctx</code>，在失去租约或关闭时及时响应取消。</p>
+<p>下面的片段假定已配置 <code>queue</code>，并由应用实现 <code>sendWebhook</code>。它把消息 ID 作为幂等键传给接收方。接收方须按键去重，Worker 对本地写入也要做幂等处理。</p>
+<pre><code class="language-go">err := sdk.Consumer().Run(ctx, queue,
+    func(ctx context.Context, d *client.Delivery) error {
         msg := d.Message()
-        if err := processIdempotently(ctx, msg.ID, msg.Body); err != nil {
-            return err // 默认可重试 NACK
+        if !json.Valid(msg.Body) {
+            return client.Permanent(errors.New("无效 JSON"))
         }
-        return nil // SDK ACK
+        return sendWebhook(ctx, msg.ID, msg.Body)
     },
 )</code></pre>
-<p>实际签名及连接配置见<a href="/docs/sdk/">Go SDK 参考</a>。为关闭操作另设有期限的 context；取消 handler 或关闭超时不会让仍在运行的 handler 自动结束。</p>
+<p>handler 返回后，若上下文仍有效且本次投递允许确认，SDK 按返回值尝试 ACK 或 NACK。若已手动确认，请直接检查那次调用的结果。处理函数正常返回也可能遇到 ACK 响应丢失，需再查条目状态。</p>
 
-<h2 id="retry-and-dead-letter">失败重试与死信</h2>
-<p>例如接收端对 <code>order-1042-webhook</code> 返回 503 时，Worker 将本次失败报告为可重试 NACK。等待期结束后，现有或其他 Worker 可以再次领取这条任务。后续收到 2xx 可以 ACK；如果达到策略的投递上限，任务进入死信。用 Admin 查询对应的 EntryID，可以辨别任务是否仍在等待重试、已完成或进入死信。</p>
-<p>返回错误会请求可重试 NACK，具体再次投递时间受队列策略和租约规则影响。对不可恢复输入，可返回 <code>sdk.Permanent(err)</code>，让 SDK 使用永久失败处置；永久失败任务进入终态管理流程。通过 Admin 的终态查询核对任务，再根据业务判断是否使用 <code>Redrive</code> 或 <code>ForceRedrive</code> 重新投递。不要把无限次重试当作默认策略，也不要对仍在 UNKNOWN 状态的操作执行重投。</p>
-<pre><code>if !validPayload(d.Message().Body) {
-    return sdk.Permanent(errors.New("invalid payload"))
-}
-return handle(ctx, d.Message())</code></pre>
-<p>Redrive 是新的管理动作，会留下审计记录；它不会撤销此前已经发生的业务副作用。先确认任务终态、原处理记录和幂等策略，再执行管理操作。</p>
+<h2 id="retry-and-dead-letter">从 HTTP 503 到重试或死信</h2>
+<table>
+  <thead><tr><th scope="col">Worker 的处理结果</th><th scope="col">Broker 接受确认后的状态</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">收到约定的成功响应，返回 <code>nil</code></th><td>ACK 后任务为 <code>COMPLETED</code>。</td></tr>
+    <tr><th scope="row">收到 503，返回普通错误</th><td>可重试 NACK 后，尚有投递次数则进入 <code>RETRY_PENDING</code>，等待结束后可再次领取。已达上限则进入 <code>DLQ</code>。</td></tr>
+    <tr><th scope="row">输入无法处理，返回 <code>client.Permanent(err)</code></th><td>永久 NACK 后直接进入 <code>DLQ</code>，停止自动重试。</td></tr>
+  </tbody>
+</table>
+<p>最大投递次数包含首次领取。Worker 失联时，租约到期也会按剩余次数安排重试或进入死信。接收方可能已完成操作，但 Worker 在 ACK 前退出。再次投递时必须沿用同一业务幂等键。</p>
+<p>查死信用 <code>GetTask</code>。先修复故障，核实业务副作用，再决定是否重新投递。<code>Redrive</code> 需要满足冷却条件，<code>ForceRedrive</code> 可跳过该条件，要求单独权限。成功后同一 Entry 的 <code>Generation</code> 增加，<code>DeliveryCount</code> 从零重新计算。管理操作可审计，已发生的外部写入仍然有效。</p>
 
 <h2 id="resolve-unknown">核实 UNKNOWN</h2>
-<p>发布超时后，SDK 可能返回 UNKNOWN，本次发布不会被 SDK 自动重投。应用应保存原 <code>Message.ID</code>，用 <code>LookupMessageIDs</code> 查出关联的 EntryID，再通过 <code>GetTask</code> 核对对应条目的状态及业务记录。同一个业务 ID 可能关联多条 Entry，应检查全部匹配项。一次未命中仍不能证明原请求未提交。SDK 对一次 UNKNOWN Claim 不会自动重发该次领取，也不会把未确认的 Delivery 交给 handler；后续轮询是一次新的 Claim。</p>
-<p>管理写入 UNKNOWN 时，使用原 ActionID 调用 <code>GetOperation</code> 查询 Meta 操作；不要用新 ActionID 重复同一意图。首次回执描述原请求，不一定代表后续工作流已经完成。对于 DATA 管理动作，使用文档和 API 明确提供的对应查询核实。</p>
-
-<h2 id="verify-recovery">可操作验证</h2>
 <ol>
-<li>启动两个独立消费者实例，让 handler 记录业务 Message.ID；发布多条任务，确认两个实例都能处理，同时每条任务的业务副作用按 ID 去重。</li>
-<li>在测试 handler 中先返回普通错误，再返回 nil；观察任务再次可处理，并确认最终 ACK 后不再作为待处理任务出现。</li>
-<li>让测试 handler 对一条无效输入返回 <code>sdk.Permanent(err)</code>；使用 Admin 终态查询确认其处于终态，再在测试环境执行 Redrive 并核对新处理及审计记录。</li>
-<li>在隔离测试环境中制造请求后响应中断，用原 Message.ID 查询；等待足够时间并重复查询。把“未查到”记录为当前查询观察，不把它解释成原请求必然未提交。</li>
+  <li><strong>发布结果未知。</strong>用原目标和业务 ID 分页调用 <code>LookupMessageIDs</code>，对每个匹配的 Entry 调用 <code>GetTask</code>。可直接使用 <a href="/docs/sdk/#admin-and-unknown">Go 查询示例</a>。同一个 ID 可关联多次发布，命中一条也未必能认定是哪一次请求。</li>
+  <li><strong>暂时没有匹配项。</strong>核对查询的分区和代次，保留原记录，稍后再查并与接收方对账。请求可能仍在途，旧结果也可能已清理。即使原样重发同一个 ID，也可能产生新任务。</li>
+  <li><strong>领取或确认结果未知。</strong>SDK 不会把未经确认的领取交给 handler，也不会重放那次 Claim。后续轮询会发起新 Claim。若 ACK 或 NACK 结果未知，用原 Entry 查询并核对业务记录，避免再次调用外部接口来试探结果。</li>
+  <li><strong>管理操作结果未知。</strong>使用原 ActionID，对队列策略等 Meta 操作调用 <code>GetOperation</code> 核对初始回执和当前进度，对分区内的 Redrive 等动作调用 <code>GetAdminAction</code>。保留原身份，避免换新 ActionID 再执行。</li>
 </ol>
-<p>以上步骤依赖可运行集群和有效权限；未配置集群时可先阅读<a href="/docs/api/">gRPC API</a>及<a href="/community/">社区支持</a>。</p>
+
+<h2 id="verify-recovery">在测试队列验证</h2>
+<ol>
+  <li>运行两个 Worker，发布多条不同 ID 的任务。按 Entry 记录领取实例，按业务 ID 核对副作用。竞争消费不保证两个 Worker 均分任务。</li>
+  <li>选择允许多次投递的队列，先令接收端返回 503，再恢复为 2xx。预期同一条目的投递次数增加，成功 ACK 后可查到 <code>COMPLETED</code>。</li>
+  <li>另发一条任务，持续返回 503 直至上限。再用无效输入验证永久失败。两条都应查到 <code>DLQ</code>，后者无需耗尽重试次数。</li>
+  <li>在隔离环境中断已发出请求的响应。若发布返回 UNKNOWN，按原 ID 核查，记录每次查询时间与结果。观察不到条目时保留待核实状态。</li>
+</ol>
+<p>尚无运行中的集群时，先<a href="/quickstart/#first-task">跑通第一条任务</a>。需要解释 HTTP、ACK 与查询结果之间的差异时，见<a href="/docs/troubleshooting/#order-webhook">订单 Webhook 排查</a>。</p>
