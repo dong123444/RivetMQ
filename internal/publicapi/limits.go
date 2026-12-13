@@ -46,6 +46,11 @@ func (l Limits) normalized() (Limits, error) {
 	if l.MaxMetadataBytes == 0 {
 		l.MaxMetadataBytes = defaultMaxMetadata
 	}
+	if l.MaxConnections < 1 || l.MaxConnections > 65536 || l.MaxHandlers < 2 || l.MaxHandlers > hardMaxPublicHandlers ||
+		l.MaxRecvMsgBytes < 1 || l.MaxRecvMsgBytes > defaultMaxSendBytes || l.MaxSendMsgBytes < 1 || l.MaxSendMsgBytes > defaultMaxSendBytes ||
+		l.MaxMetadataBytes < 256 || l.MaxMetadataBytes > defaultMaxMetadata {
+		return Limits{}, errors.New("publicapi: invalid or unbounded listener budgets")
+	}
 	if l.MaxInFlightBytes == 0 {
 		if l.MaxHandlers > hardMaxPublicBytes/l.MaxRecvMsgBytes {
 			return Limits{}, errors.New("publicapi: in-flight byte budget overflows")
@@ -58,17 +63,26 @@ func (l Limits) normalized() (Limits, error) {
 	if l.P2ReserveHandlers == 0 {
 		l.P2ReserveHandlers = min(32, l.MaxHandlers/8)
 	}
+	if l.MaxInFlightBytes < l.MaxRecvMsgBytes || l.MaxInFlightBytes > hardMaxPublicBytes ||
+		l.P1ReserveHandlers < 1 || l.P1ReserveHandlers >= l.MaxHandlers || l.P2ReserveHandlers < 0 || l.P2ReserveHandlers >= l.MaxHandlers-l.P1ReserveHandlers {
+		return Limits{}, errors.New("publicapi: invalid or unbounded listener budgets")
+	}
 	if l.P1ReserveBytes == 0 {
+		if l.P1ReserveHandlers > l.MaxInFlightBytes/l.MaxRecvMsgBytes {
+			return Limits{}, errors.New("publicapi: P1 reserve exceeds in-flight byte budget")
+		}
 		l.P1ReserveBytes = l.P1ReserveHandlers * l.MaxRecvMsgBytes
 	}
 	if l.P2ReserveBytes == 0 {
+		if l.P2ReserveHandlers > l.MaxInFlightBytes/l.MaxRecvMsgBytes {
+			return Limits{}, errors.New("publicapi: P2 reserve exceeds in-flight byte budget")
+		}
 		l.P2ReserveBytes = l.P2ReserveHandlers * l.MaxRecvMsgBytes
 	}
-	if l.MaxConnections < 1 || l.MaxConnections > 65536 || l.MaxHandlers < 2 || l.MaxHandlers > hardMaxPublicHandlers ||
-		l.MaxRecvMsgBytes < 1 || l.MaxRecvMsgBytes > defaultMaxSendBytes || l.MaxSendMsgBytes < 1 || l.MaxSendMsgBytes > defaultMaxSendBytes ||
-		l.MaxMetadataBytes < 256 || l.MaxMetadataBytes > defaultMaxMetadata || l.MaxInFlightBytes < l.MaxRecvMsgBytes || l.MaxInFlightBytes > hardMaxPublicBytes ||
-		l.P1ReserveHandlers < 1 || l.P1ReserveHandlers >= l.MaxHandlers || l.P2ReserveHandlers < 0 || l.P1ReserveHandlers+l.P2ReserveHandlers >= l.MaxHandlers ||
-		l.P1ReserveBytes < l.MaxRecvMsgBytes || l.P2ReserveBytes < 0 || l.P1ReserveBytes+l.P2ReserveBytes >= l.MaxInFlightBytes {
+	// 准入按完整请求计费。先留出一个 P3 请求，再逐项扣减，避免预留之和溢出。
+	reservable := l.MaxInFlightBytes - l.MaxRecvMsgBytes
+	if l.P1ReserveBytes < l.MaxRecvMsgBytes || l.P1ReserveBytes > reservable ||
+		l.P2ReserveBytes < 0 || l.P2ReserveBytes > reservable-l.P1ReserveBytes {
 		return Limits{}, errors.New("publicapi: invalid or unbounded listener budgets")
 	}
 	return l, nil

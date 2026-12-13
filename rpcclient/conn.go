@@ -204,6 +204,9 @@ func (c *Conn) Invoke(ctx context.Context, method string, args any, reply any, _
 	if !ok || isNilMessage(responseMessage) {
 		return ErrInvalidArgument
 	}
+	if proto.Size(requestMessage) > c.config.MaxRequestBytes {
+		return ErrInvalidArgument
+	}
 	encoded, err := proto.Marshal(requestMessage)
 	if err != nil {
 		return ErrInvalidArgument
