@@ -3,10 +3,12 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,5 +78,46 @@ func TestOTLPHTTPJSONStandardShape(t *testing.T) {
 	encoded, _ := json.Marshal(payload)
 	if strings.Contains(string(encoded), "must-not-appear") {
 		t.Fatal("filtered attribute appeared in OTLP payload")
+	}
+}
+
+func TestOTLPHTTPRedirectDoesNotForwardSpans(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var firstRequests, secondRequests atomic.Int32
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				secondRequests.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer second.Close()
+
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				firstRequests.Add(1)
+				w.Header().Set("Location", second.URL)
+				w.WriteHeader(status)
+			}))
+			defer first.Close()
+
+			o := validOptions(nil)
+			o.OTLPHTTPEndpoint = first.URL
+			o.HTTPTimeout = time.Second
+			r, err := New(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, span := r.Tracer().Start(context.Background(), "claim")
+			span.End()
+			closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := r.Close(closeCtx); !errors.Is(err, errExportFailed) {
+				t.Fatalf("重定向应返回导出失败，实际为 %v", err)
+			}
+			if got := firstRequests.Load(); got != 1 {
+				t.Errorf("配置的采集器收到 %d 次请求，预期 1 次", got)
+			}
+			if got := secondRequests.Load(); got != 0 {
+				t.Errorf("重定向目标收到 %d 次请求，预期 0 次", got)
+			}
+		})
 	}
 }

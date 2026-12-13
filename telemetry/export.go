@@ -57,7 +57,12 @@ func newOTLPHTTPExporter(identity Identity, endpoint string, timeout time.Durati
 		attribute.String("deployment.environment.name", identity.Environment),
 		attribute.String("rivetmq.cluster.uid", identity.ClusterUID),
 	)
-	return &otlpHTTPExporter{endpoint: u.String(), client: &http.Client{Timeout: timeout}, identity: identity, drop: drop, resource: res}, nil
+	client := &http.Client{
+		Timeout: timeout,
+		// 只向配置的采集器导出，重定向由 ExportSpans 按非成功响应处理。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &otlpHTTPExporter{endpoint: u.String(), client: client, identity: identity, drop: drop, resource: res}, nil
 }
 
 func (e *otlpHTTPExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
