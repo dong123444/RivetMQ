@@ -210,9 +210,9 @@ func Decode(data []byte) (Frame, error) {
 		if err := decoder.Decode(&frozen); err != nil {
 			return Frame{}, fmt.Errorf("解码固定v9服务命令帧: %w", err)
 		}
-		cmd, err := frozen.Command.command()
-		if err != nil {
-			return Frame{}, err
+		cmd, commandErr := frozen.Command.command()
+		if commandErr != nil {
+			return Frame{}, commandErr
 		}
 		wire = wireFrame{Scope: frozen.Scope.scope(), Origin: frozen.Origin.origin(), InitialPeers: frozen.InitialPeers, Command: cmd}
 		canonical, err = json.Marshal(wireFrameV9{Scope: freezeScopeV6(wire.Scope), Origin: freezeOriginV6(wire.Origin), InitialPeers: wire.InitialPeers, Command: freezeServiceCommandV9(wire.Command)})
