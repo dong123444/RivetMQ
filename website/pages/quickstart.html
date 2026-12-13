@@ -1,6 +1,6 @@
 <h2 id="prerequisites">准备源码和 Go</h2>
 <p>RivetMQ 由个人开发维护，项目服务器资源有限。下载源码即可在本机试用，压测也请使用自己的实例。</p>
-<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V{{VERSION}}.zip">下载 RivetMQ {{VERSION}} 源码 ZIP</a> 并解压。在包含 <code>go.mod</code> 的目录打开 PowerShell 或 Bash，运行 <code>go version</code>。本例使用 Go 1.26.4，首次运行需要下载 Go 模块。</p>
+<p><a href="https://github.com/dong123444/RivetMQ/archive/refs/tags/V{{VERSION}}.zip">下载 RivetMQ {{VERSION}} 源码 ZIP</a> 并解压。在包含 <code>go.mod</code> 的目录打开 PowerShell 或 Bash，运行 <code>go version</code>。本例使用 Go 1.26.12，首次运行需要下载 Go 模块。</p>
 <ul>
   <li><strong>Windows amd64</strong>　请使用本地 NTFS。确保 <code>TEMP</code> 和 <code>TMP</code> 指向可写的短路径目录。</li>
   <li><strong>Linux amd64 / WSL2</strong>　请使用本地 ext4。WSL2 用户可在发行版的主目录解压。若 <code>/tmp</code> 使用 tmpfs，请先在 Bash 里指定 ext4 临时目录。</li>

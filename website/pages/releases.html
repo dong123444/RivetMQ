@@ -12,7 +12,7 @@
 cd RivetMQ</code></pre>
 <p>第一次使用请看<a href="/quickstart/">快速开始</a>。反馈时请附 RivetMQ 与 Go 版本以及运行平台。</p>
 <h2 id="compatibility">兼容性</h2>
-<p>本版示例使用 Go 1.26.4。Windows amd64 使用本地 NTFS，Linux amd64 使用本地 ext4，详见<a href="/docs/install/#platform-support">安装指南</a>。</p>
+<p>建议使用 Go 1.26.12 构建示例。Windows amd64 使用本地 NTFS，Linux amd64 使用本地 ext4，详见<a href="/docs/install/#platform-support">安装指南</a>。</p>
 <p><strong>与 2.2 混跑期间，以及降级让旧版接任 Leader 前，每个分区的在租与等待重试任务合计须不超过 4096。</strong>请先做异机备份，再在隔离环境验证目标版本能读取保留的 WAL 和快照并恢复收发。参见<a href="/docs/maintenance/#upgrade-and-rollback">升级与回退</a>。</p>
 <h2 id="previous">上一版本</h2>
 <p><a href="https://github.com/dong123444/RivetMQ/tree/V2.2">V2.2 源码</a>保留原标签。该版改进了 Meta 日志预算计量，并提供订单 Webhook 示例。</p>

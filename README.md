@@ -10,7 +10,7 @@ RivetMQ 由个人开发维护。项目服务器资源有限，请在自己的电
 
 ## 在本机跑通一条任务
 
-[下载 2.3 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.3.zip) 并解压，或运行 `git clone -b V2.3 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.4，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证两笔订单的 Webhook 投递。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。若 WSL2 的 `/tmp` 为 tmpfs，先按[环境准备](https://mingxiangji.cn/quickstart/#prerequisites)设置 `TMPDIR`。
+[下载 2.3 源码 ZIP](https://github.com/dong123444/RivetMQ/archive/refs/tags/V2.3.zip) 并解压，或运行 `git clone -b V2.3 --depth 1 https://github.com/dong123444/RivetMQ.git`。使用 Go 1.26.12，在源码根目录运行下面的集成测试。测试在本机启动节点、初始化凭据并创建测试队列，通过 TLS 和 Go SDK 验证两笔订单的 Webhook 投递。Windows 的 `TEMP` 和 `TMP` 应指向可写的短路径 NTFS 目录，例如 `C:\Temp`。Linux 的临时目录应位于本地 ext4 上。若 WSL2 的 `/tmp` 为 tmpfs，先按[环境准备](https://mingxiangji.cn/quickstart/#prerequisites)设置 `TMPDIR`。
 
 ```sh
 go test -mod=readonly -count=1 -v -run '^TestOrderWebhook$' ./internal/node

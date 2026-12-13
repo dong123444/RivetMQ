@@ -3,7 +3,7 @@ param([switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$expectedGo = 'go1.26.4'
+$expectedGo = 'go1.26.12'
 $expectedProtoc = 'libprotoc 29.3'
 $expectedProtoModule = 'v1.36.11'
 $expectedGrpcPlugin = '1.6.2'

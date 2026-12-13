@@ -1,7 +1,7 @@
 <p>本页说明如何从源码构建并启动节点。首次体验可以先按<a href="/quickstart/">快速开始</a>运行本机收发测试。平台要求见<a href="/releases/">版本与兼容性</a>。</p>
 
 <h2 id="build-from-source">从源码构建</h2>
-<p>使用 Go 1.26.4。Windows 11 / amd64 用户在源码根目录打开 PowerShell 执行以下命令。</p>
+<p>使用 Go 1.26.12。Windows 11 / amd64 用户在源码根目录打开 PowerShell 执行以下命令。</p>
 <pre><code class="language-powershell">$env:GOTOOLCHAIN = 'local'
 New-Item -ItemType Directory -Force -Path '.temp/bin' | Out-Null
 go build -mod=readonly -p 1 -o .temp/bin/rivetmq-node.exe ./cmd/rivetmq-node</code></pre>
@@ -36,7 +36,7 @@ CGO_ENABLED=0 go build -mod=readonly -o .temp/bin/rivetmq-node ./cmd/rivetmq-nod
 
 <h2 id="troubleshoot-build">构建问题自查</h2>
 <ul>
-<li><code>go version</code> 确认当前终端实际使用的 Go；本指南使用 Go 1.26.4。</li>
+<li><code>go version</code> 确认当前终端实际使用的 Go；本指南使用 Go 1.26.12。</li>
 <li>确认从源码根目录执行命令，且输出目录可写。</li>
 <li>若 build 成功但启动失败，检查 bootstrap 文件路径、大小、JSON 字段拼写和 PEM 路径；配置要求见<a href="/docs/configuration/">节点配置参考</a>。</li>
 <li>不要把密钥、证书私钥、真实集群地址或本地私有路径贴入公开问题；使用脱敏错误和复现步骤，可到<a href="/community/">社区</a>讨论。</li>

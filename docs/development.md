@@ -14,7 +14,7 @@ cd RivetMQ
 | 工具 | 版本或要求 | 用途 |
 | --- | --- | --- |
 | Git | 可用的 Git for Windows | 获取代码、提交与推送 |
-| Go | 1.26.4，windows/amd64 | 与协议生成脚本要求一致 |
+| Go | 1.26.12，windows/amd64 | 与协议生成脚本要求一致 |
 | protoc | 29.3 | 重新生成 Protobuf / gRPC 文件 |
 | gcc | 支持 cgo 的 Windows gcc，例如 WinLibs POSIX UCRT | 执行 `go test -race` |
 | protoc-gen-go | protobuf v1.36.11 | 由项目生成脚本使用锁定模块临时构建 |
@@ -36,7 +36,7 @@ go mod download
 
 ## Linux 构建、启动和测试
 
-使用 Go 1.26.4 和本地 ext4。普通构建可关闭 cgo，运行 race 测试需要 gcc 和 C 运行库头文件。节点使用仓库已提交的协议生成结果。
+使用 Go 1.26.12 和本地 ext4。普通构建可关闭 cgo，运行 race 测试需要 gcc 和 C 运行库头文件。节点使用仓库已提交的协议生成结果。
 
 ```bash
 go version
@@ -81,7 +81,7 @@ Push-Location $toolModule
 try {
     go mod init rivetmq.local/grpc-plugin-tools
     if ($LASTEXITCODE -ne 0) { throw '工具模块初始化失败' }
-    go mod edit '-go=1.26.0'
+    go mod edit '-go=1.26.12'
     if ($LASTEXITCODE -ne 0) { throw '工具模块 Go 版本设置失败' }
     go mod edit '-require=google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2'
     if ($LASTEXITCODE -ne 0) { throw 'grpc 插件版本设置失败' }
