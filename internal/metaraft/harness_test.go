@@ -297,30 +297,14 @@ func TestMetaRaftRF3RequiresQuorumForLinearRead(t *testing.T) {
 	}
 
 	request := ReadRequest{RequestID: [16]byte{1}, Query: metastore.Query{Kind: metastore.QueryMeta}}
-	result := make(chan error, 1)
-	go func() {
-		proof, err := leader.ReadLinearizable(ctx, request)
-		if err == nil && (proof.ReadIndex == 0 || proof.AppliedIndex < proof.ReadIndex || proof.CommitIndex < proof.ReadIndex || !proof.Value.Found) {
-			err = fmt.Errorf("ReadIndex 证明不完整: %+v", proof)
-		}
-		result <- err
-	}()
-	for i := 0; i < 40; i++ {
-		if err := mesh.tickAndDeliver(ctx); err != nil {
-			t.Fatalf("驱动 quorum ReadIndex: %v", err)
-		}
-		select {
-		case err := <-result:
-			if err != nil {
-				t.Fatalf("quorum 线性读取失败: %v", err)
-			}
-			goto quorumReadOK
-		default:
-		}
+	proof, err := m2bReadLinearizable(ctx, mesh, leader, request)
+	if err != nil {
+		t.Fatalf("quorum 线性读取失败: %v", err)
 	}
-	t.Fatal("RF3 已有 quorum 时 ReadIndex 未完成")
+	if proof.ReadIndex == 0 || proof.AppliedIndex < proof.ReadIndex || proof.CommitIndex < proof.ReadIndex || !proof.Value.Found {
+		t.Fatalf("ReadIndex 证明不完整: %+v", proof)
+	}
 
-quorumReadOK:
 	mesh.mu.Lock()
 	mesh.drop = true
 	mesh.mu.Unlock()
