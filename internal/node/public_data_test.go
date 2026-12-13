@@ -17,8 +17,10 @@ import (
 	sdkclient "github.com/dong123444/RivetMQ/client"
 	"github.com/dong123444/RivetMQ/internal/auth"
 	"github.com/dong123444/RivetMQ/internal/meta"
+	"github.com/dong123444/RivetMQ/internal/metaraft"
 	"github.com/dong123444/RivetMQ/internal/metastore"
 	"github.com/dong123444/RivetMQ/internal/queue"
+	"github.com/dong123444/RivetMQ/internal/raftplane"
 )
 
 func dataPublicOptions(t *testing.T) *PublicOptions {
@@ -260,6 +262,73 @@ func TestOfflineOldRF3(t *testing.T) {
 
 func TestReplicaReAddAfterRetirement(t *testing.T) {
 	runPublicDataRF3Fault(t, true, true, false, true)
+}
+
+// 替换意图已提交。这里只重新观察同一动作，不重发写请求，也不重试缺失或无效的证明。
+func readReplacementProjection(t *testing.T, ctx context.Context, action meta.ActionID, read func(context.Context, metastore.Query, [16]byte) (metaraft.ReadProof, error)) (metaraft.ReadProof, error) {
+	t.Helper()
+	const maxRetries = 3
+	query := metastore.Query{Kind: metastore.QueryOwnReplicaReplacement, ActionID: action}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return metaraft.ReadProof{}, err
+		}
+		proof, err := read(ctx, query, randomNonce())
+		// 只接受明确的入场拒绝，不能因多控制器聚合错误中含有限流就掩盖其他失败。
+		status, direct := err.(*raftplane.HTTPError)
+		busy := err == raftplane.ErrHandlerCapacity || direct && errors.Is(status, raftplane.ErrHandlerCapacity)
+		if !busy || attempt == maxRetries {
+			return proof, err
+		}
+		delay := 50 * time.Millisecond << attempt
+		t.Logf("动作 %s 读取加入投影时处理名额已满，%v 后重读 (%d/%d)", action, delay, attempt+1, maxRetries)
+		select {
+		case <-ctx.Done():
+			return metaraft.ReadProof{}, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func TestReplacementProjectionReadBackpressure(t *testing.T) {
+	const action = meta.ActionID("rf3-read-projection")
+	busy := raftplane.ErrHandlerCapacity
+	unavailable := &raftplane.HTTPError{StatusCode: 503}
+	mixed := errors.Join(busy, auth.ErrPermissionDenied)
+	for _, tc := range []struct {
+		name    string
+		returns []error
+		cancel  bool
+		want    error
+	}{
+		{"首次读到空投影交由调用方校验", []error{nil}, false, nil},
+		{"容量恢复", []error{busy, busy, nil}, false, nil},
+		{"持续满载", []error{busy, busy, busy, busy}, false, busy},
+		{"其他503", []error{unavailable}, false, unavailable},
+		{"拒绝授权", []error{auth.ErrPermissionDenied}, false, auth.ErrPermissionDenied},
+		{"限流后授权失效", []error{busy, auth.ErrPermissionDenied}, false, auth.ErrPermissionDenied},
+		{"复合错误", []error{mixed}, false, mixed},
+		{"取消", []error{busy}, true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			seen := make(map[[16]byte]bool)
+			proof, err := readReplacementProjection(t, ctx, action, func(attempt context.Context, q metastore.Query, id [16]byte) (metaraft.ReadProof, error) {
+				if attempt != ctx || q.Kind != metastore.QueryOwnReplicaReplacement || q.ActionID != action || id == ([16]byte{}) || seen[id] || len(seen) >= len(tc.returns) {
+					t.Fatal("读取改变了动作、预算、请求身份或超出尝试次数")
+				}
+				seen[id] = true
+				if tc.cancel {
+					cancel()
+				}
+				return metaraft.ReadProof{ReadIndex: uint64(len(seen))}, tc.returns[len(seen)-1]
+			})
+			if !errors.Is(err, tc.want) || len(seen) != len(tc.returns) || err == nil && proof.ReadIndex != uint64(len(seen)) {
+				t.Fatalf("读取次数=%d 返回位置=%d 错误=%v", len(seen), proof.ReadIndex, err)
+			}
+		})
+	}
 }
 
 func runPublicDataRF3Fault(t *testing.T, unassignedD, automatic, offlineOld bool, repeatRetired ...bool) {
@@ -551,7 +620,7 @@ func runPublicDataRF3Fault(t *testing.T, unassignedD, automatic, offlineOld bool
 			t.Fatal("准备意图未持久提交", result)
 		}
 	}
-	proof, err := nodes[3].readOwnDataProof(ctx, metastore.Query{Kind: metastore.QueryOwnReplicaReplacement, ActionID: prepareAction}, randomNonce())
+	proof, err := readReplacementProjection(t, ctx, prepareAction, nodes[3].readOwnDataProof)
 	if err != nil || proof.Value.ReplicaJoin == nil || proof.Value.Topology == nil {
 		dumpCandidateFailures()
 		t.Fatal("实际D TLS缺少原加入投影", err)
@@ -626,7 +695,7 @@ func runPublicDataRF3Fault(t *testing.T, unassignedD, automatic, offlineOld bool
 				t.Fatal("第二次替换意图未提交", result, err)
 			}
 			_ = secondSDK.Close(ctx)
-			joinProof, proofErr := nodes[2].readOwnDataProof(ctx, metastore.Query{Kind: metastore.QueryOwnReplicaReplacement, ActionID: secondAction}, randomNonce())
+			joinProof, proofErr := readReplacementProjection(t, ctx, secondAction, nodes[2].readOwnDataProof)
 			if proofErr != nil || joinProof.Value.ReplicaJoin == nil {
 				t.Fatalf("Meta未投影已提交的C新ReplicaID出生来源: proof=%v projection=%+v", proofErr, joinProof.Value.ReplicaJoin)
 			}
@@ -819,7 +888,7 @@ func runPublicDataRF3Fault(t *testing.T, unassignedD, automatic, offlineOld bool
 	}
 	// 固定Meta中的源成员也须以自己的当前管理Claim读取同一原动作，不能伪装成纯DATA会话。
 	for _, source := range sourceNodes {
-		sourceProof, err := nodes[source].readOwnDataProof(ctx, metastore.Query{Kind: metastore.QueryOwnReplicaReplacement, ActionID: prepareAction}, randomNonce())
+		sourceProof, err := readReplacementProjection(t, ctx, prepareAction, nodes[source].readOwnDataProof)
 		if err != nil || sourceProof.Value.ReplicaJoin == nil || sourceProof.Value.Topology == nil || sourceProof.Value.ReplicaJoin.Validate(*sourceProof.Value.Topology, nodes[source].options.NodeUID) != nil {
 			t.Fatal("实际源成员缺少自身原意图线性证明", source, err)
 		}
