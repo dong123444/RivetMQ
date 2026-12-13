@@ -255,12 +255,13 @@ func (d *Delivery) cancelHandler() {
 func (d *Delivery) String() string   { return "client.Delivery{<redacted>}" }
 func (d *Delivery) GoString() string { return d.String() }
 func (d *Delivery) MarshalJSON() ([]byte, error) {
+	revision := d.LeaseRevision()
 	return json.Marshal(struct {
 		Entry      EntryID `json:"entry"`
 		Generation uint64  `json:"generation"`
 		Revision   uint64  `json:"revision"`
 		MessageID  string  `json:"message_id"`
-	}{d.entry, d.generation, d.revision, d.message.ID})
+	}{d.entry, d.generation, revision, d.message.ID})
 }
 
 func (d *Delivery) canStartHandler(now time.Time, renewFirstSuccess bool, renewedDeadline time.Time) bool {

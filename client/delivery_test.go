@@ -29,6 +29,51 @@ func TestDeliveryFormattingAndJSONRedactTokenAndReturnCopies(t *testing.T) {
 	}
 }
 
+func TestDeliveryMarshalJSONWaitsForRenewalRevisionAndRedactsToken(t *testing.T) {
+	d := &Delivery{entry: EntryID{PartitionUID: "p", Position: Position{Index: 7, Ordinal: 2}}, generation: 4, revision: 5, token: []byte("private-token"), message: Message{ID: "message-1"}}
+	started := make(chan struct{})
+	result := make(chan []byte, 1)
+	var marshalErr error
+
+	// 模拟后台续约持有状态写锁并推进 revision；JSON 序列化应等待续约完成。
+	d.stateMu.Lock()
+	go func() {
+		close(started)
+		wire, err := json.Marshal(d)
+		marshalErr = err
+		result <- wire
+	}()
+	<-started
+	select {
+	case wire := <-result:
+		d.stateMu.Unlock()
+		t.Fatalf("MarshalJSON 未等待续约写锁：%s", wire)
+	case <-time.After(20 * time.Millisecond):
+	}
+	d.revision = 6
+	d.stateMu.Unlock()
+
+	wire := <-result
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	var got struct {
+		Entry      EntryID `json:"entry"`
+		Generation uint64  `json:"generation"`
+		Revision   uint64  `json:"revision"`
+		MessageID  string  `json:"message_id"`
+	}
+	if err := json.Unmarshal(wire, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Entry != d.entry || got.Generation != 4 || got.Revision != 6 || got.MessageID != "message-1" {
+		t.Fatalf("unexpected Delivery JSON fields: %+v", got)
+	}
+	if strings.Contains(string(wire), "private-token") {
+		t.Fatalf("token leaked in JSON: %s", wire)
+	}
+}
+
 func TestMessageFormattingAndJSONRedactBody(t *testing.T) {
 	m := Message{ID: "m", Body: []byte("private-body")}
 	for _, got := range []string{m.String(), m.GoString()} {
