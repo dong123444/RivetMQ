@@ -42,7 +42,8 @@ func (r *Runner) proposeSettlementBatchAuthorized(ctx context.Context, session a
 			return BatchProposal{}, ErrNotAdmitted
 		}
 	}
-	if string(target.ClusterUID) != r.identity.Scope.ClusterUID || target.QueueUID != r.identity.Scope.QueueUID || target.PartitionUID != r.identity.Scope.PartitionUID || target.PlacementEpoch == 0 || target.PlacementEpoch != r.claimPlacementEpoch() {
+	// 当前布局会随副本替换更新，只在分区 owner 内读取。
+	if string(target.ClusterUID) != r.identity.Scope.ClusterUID || target.QueueUID != r.identity.Scope.QueueUID || target.PartitionUID != r.identity.Scope.PartitionUID || target.PlacementEpoch == 0 {
 		return BatchProposal{}, auth.ErrPermissionDenied
 	}
 	owned := append([]apicontract.Settlement(nil), settlements...)
@@ -76,8 +77,12 @@ func (r *Runner) proposeSettlementBatchOwner(request ownerRequest) ownerReply {
 	if err != nil {
 		return ownerReply{err: err}
 	}
-	if facts.Queue.QueueUID != r.identity.Scope.QueueUID || facts.Queue.PartitionUID != r.identity.Scope.PartitionUID || facts.Queue.OwnerGroupUID != r.identity.Scope.OwnerGroupUID || uint64(facts.Queue.Fence.Epoch) != first.Target().PlacementEpoch {
+	if facts.Queue.QueueUID != r.identity.Scope.QueueUID || facts.Queue.PartitionUID != r.identity.Scope.PartitionUID || facts.Queue.OwnerGroupUID != r.identity.Scope.OwnerGroupUID {
 		return ownerReply{err: auth.ErrPermissionDenied}
+	}
+	// 替换副本只推进布局版本，队列生命周期由本地围栏独立证明。
+	if _, err := r.dataServiceTarget(uint64(facts.Queue.Fence.Epoch), first.Target().PlacementEpoch); err != nil {
+		return ownerReply{err: err}
 	}
 	permissions, err := auth.PermissionsForQueueCommand(commandKind)
 	if err != nil {
