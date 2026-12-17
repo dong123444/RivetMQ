@@ -1482,6 +1482,23 @@ func TestRemoteIntegrationGetTaskRejectsStaleTermOrInvalidReadProof(t *testing.T
 	})
 }
 
+func TestRemoteIntegrationProducerRefreshesCachedNotReadyRoute(t *testing.T) {
+	integration := newRemoteIntegration(t)
+	integration.state.claimRouteUnready.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ref := QueueRef{UID: "wire-queue"}
+	initial, err := integration.client.Admin().DescribeQueue(ctx, ref)
+	if err != nil || len(initial.Partitions) != 1 || initial.Partitions[0].Ready {
+		t.Fatalf("未能预热未就绪路由 %v", err)
+	}
+	integration.state.claimRouteUnready.Store(false)
+	result, err := integration.client.Producer().Publish(ctx, ref, Message{ID: "publish-once"})
+	if err != nil || result.Outcome != OutcomeKnownApplied || integration.state.publishCalls.Load() != 1 {
+		t.Fatalf("恢复后应只发布一次，结果 %v，请求 %d，错误 %v", result.Outcome, integration.state.publishCalls.Load(), err)
+	}
+}
+
 func TestRemoteIntegrationConsumerRefreshesCachedNotReadyRoute(t *testing.T) {
 	integration := newRemoteIntegration(t)
 	integration.state.claimRouteUnready.Store(true)

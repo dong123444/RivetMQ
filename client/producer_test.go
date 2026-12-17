@@ -137,6 +137,69 @@ func TestPublishUnknownDoesNotAutomaticallyRetry(t *testing.T) {
 	}
 }
 
+func TestPublishMalformedNotLeaderIsNeverRetried(t *testing.T) {
+	cfg := testConfig()
+	cfg.ClusterUID = "discovery-cluster"
+	node := queueDiscoveryNode{nodeUID: "a", admin: cfg.Seeds[0].Admin, client: cfg.Seeds[0].Client}
+	response := queueDiscoveryResponse(node, []queueDiscoveryNode{node}, map[uint32]queueDiscoveryNode{0: node}, 1)
+	q, err := queueDescriptionFromProto(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		position *apiv1.Position
+		want     Outcome
+		calls    int
+	}{
+		{"零索引", &apiv1.Position{}, OutcomeUnknown, 1},
+		{"已应用位置", &apiv1.Position{Index: 8}, OutcomeUnknown, 1},
+		{"明确未接纳", nil, OutcomeKnownRejected, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(context.Background())
+			if _, err := c.cache.StoreIfNewer(q); err != nil {
+				t.Fatal(err)
+			}
+			rpc := &fixedQueueRefreshRPC{applied: tc.position, response: response}
+			c.rpc = rpc
+			result, err := c.Producer().Publish(context.Background(), QueueRef{UID: q.QueueUID}, Message{ID: "only-once"})
+			if err == nil || result.Outcome != tc.want || rpc.publishCalls != tc.calls || rpc.describeCalls != tc.calls-1 {
+				t.Fatalf("回执分类或重试次数错误，结果 %v，发布 %d，发现 %d，错误 %v", result.Outcome, rpc.publishCalls, rpc.describeCalls, err)
+			}
+		})
+	}
+}
+
+func TestPublishNotReadyRefreshUsesSelectedQueueUIDOnce(t *testing.T) {
+	c, err := New(testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := routeSnapshot(1, 1)
+	q.Name = "same-name"
+	q.Partitions[0].Ready = false
+	q.Partitions[0].LeaderEndpoint = ""
+	q.Partitions[0].LeaderNodeUID = ""
+	if _, err := c.cache.StoreIfNewer(q); err != nil {
+		t.Fatal(err)
+	}
+	c.routes[q.QueueUID] = c.cache
+	rpc := &fixedQueueRefreshRPC{}
+	c.rpc = rpc
+	got, err := c.Producer().publishBatch(context.Background(), QueueRef{Name: "same-name"}, []Message{{ID: "same-id"}})
+	if err != nil || len(got) != 1 || got[0].Result.Outcome != OutcomeKnownRejected || !errors.Is(got[0].Err, ErrNotLeader) {
+		t.Fatalf("refresh failure must preserve the known rejection: results=%+v err=%v", got, err)
+	}
+	if rpc.describeCalls != 1 || rpc.describeQueueUID != "q" || rpc.publishCalls != 0 {
+		t.Fatalf("want one bounded refresh pinned to selected UID q, got describe=%d uid=%q publish=%d", rpc.describeCalls, rpc.describeQueueUID, rpc.publishCalls)
+	}
+}
+
 func TestInvalidBatchDoesNotCallRPCAndMapsEveryInputNotSent(t *testing.T) {
 	cfg := testConfig()
 	c, err := New(cfg)
@@ -173,6 +236,31 @@ func (r *recordingRPC) DescribeCluster(context.Context, *apiv1.DescribeClusterRe
 func (r *recordingRPC) DescribeQueue(context.Context, *apiv1.DescribeQueueRequest) (*apiv1.DescribeQueueResponse, error) {
 	return nil, errors.New("unused")
 }
+
+type fixedQueueRefreshRPC struct {
+	recordingRPC
+	describeCalls    int
+	describeQueueUID string
+	applied          *apiv1.Position
+	response         *apiv1.DescribeQueueResponse
+}
+
+func (r *fixedQueueRefreshRPC) DescribeQueue(_ context.Context, req *apiv1.DescribeQueueRequest) (*apiv1.DescribeQueueResponse, error) {
+	r.describeCalls++
+	r.describeQueueUID = req.GetQueueUid()
+	if r.response != nil {
+		return r.response, nil
+	}
+	return nil, errors.New("refresh unavailable")
+}
+
+func (r *fixedQueueRefreshRPC) PublishBatch(_ context.Context, req *apiv1.PublishBatchRequest) (*apiv1.PublishBatchResponse, error) {
+	r.publishCalls++
+	return &apiv1.PublishBatchResponse{Results: []*apiv1.OperationResult{{
+		Code: apiv1.ResultCode_RESULT_CODE_NOT_LEADER, Target: req.Items[0].Target, AppliedPosition: r.applied,
+	}}}, nil
+}
+
 func (r *recordingRPC) PublishBatch(context.Context, *apiv1.PublishBatchRequest) (*apiv1.PublishBatchResponse, error) {
 	r.publishCalls++
 	return nil, r.publishErr

@@ -35,3 +35,22 @@ func TestRouteCacheComparesLeaderTermOnlyWithinPartition(t *testing.T) {
 		t.Fatalf("independent partition term must be accepted: %v", err)
 	}
 }
+
+func TestRouteCacheDoesNotMarkPreservedUnavailableLeaderReady(t *testing.T) {
+	c := NewRouteCache()
+	old := routeSnapshot(1, 8)
+	old.Partitions[0].Ready = false
+	old.Partitions[0].LeaderEndpoint = ""
+	old.Partitions[0].LeaderNodeUID = ""
+	if _, err := c.StoreIfNewer(old); err != nil {
+		t.Fatal(err)
+	}
+	next := routeSnapshot(2, 7)
+	if _, err := c.StoreIfNewer(next); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := c.Load()
+	if got.Partitions[0].Ready {
+		t.Fatalf("preserving the older unavailable leader must keep route unavailable: %+v", got.Partitions[0])
+	}
+}

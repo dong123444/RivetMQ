@@ -64,6 +64,107 @@ func TestReviewClaimAcceptsInitialGenerationZero(t *testing.T) {
 	}
 }
 
+func TestReviewClaimRejectsContradictoryAppliedAndEmptyResponses(t *testing.T) {
+	target := QueueTarget{ClusterUID: "c", QueueUID: "q", PartitionUID: "p", PlacementEpoch: 1}
+	entry := &apiv1.EntryID{PartitionUid: "p", Position: &apiv1.Position{Index: 3}}
+	delivery := &apiv1.Delivery{EntryId: entry, Envelope: &apiv1.MessageEnvelope{MessageId: "x"}, Generation: 0, DeliveryCount: 1, RawToken: make([]byte, 32), LeaseRevision: 1, LeaseDurationNanos: uint64(5 * time.Second)}
+	for _, tc := range []struct {
+		name       string
+		code       apiv1.ResultCode
+		applied    *apiv1.Position
+		deliveries []*apiv1.Delivery
+	}{
+		{"empty with message", apiv1.ResultCode_RESULT_CODE_EMPTY, nil, []*apiv1.Delivery{delivery}},
+		{"non-applied with message", apiv1.ResultCode_RESULT_CODE_PERMISSION_DENIED, nil, []*apiv1.Delivery{delivery}},
+		{"applied missing position", apiv1.ResultCode_RESULT_CODE_APPLIED, nil, []*apiv1.Delivery{delivery}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(context.Background())
+			q := routeSnapshot(1, 1)
+			c.rpc = &reviewClaimResponseRPC{response: &apiv1.ClaimResponse{Result: &apiv1.OperationResult{Code: tc.code, Target: targetProto(target), AppliedPosition: tc.applied}, Deliveries: tc.deliveries}}
+			got, empty, err := c.Consumer().claimOne(context.Background(), q, q.Partitions[0], 1)
+			if err == nil || !isClaimOutcomeUnknown(err) || got != nil || empty {
+				t.Fatalf("矛盾响应必须 UNKNOWN: delivery=%v empty=%v err=%v", got, empty, err)
+			}
+		})
+	}
+}
+
+type reviewClaimResponseRPC struct {
+	recordingRPC
+	response *apiv1.ClaimResponse
+}
+
+func (r *reviewClaimResponseRPC) Claim(context.Context, *apiv1.ClaimRequest) (*apiv1.ClaimResponse, error) {
+	return r.response, nil
+}
+
+type partialRouteRPC struct {
+	recordingRPC
+	ready              *apiv1.DescribeQueueResponse
+	cancel             context.CancelFunc
+	discoveries, calls int
+	recovered          bool
+}
+
+func (r *partialRouteRPC) DescribeQueue(_ context.Context, req *apiv1.DescribeQueueRequest) (*apiv1.DescribeQueueResponse, error) {
+	r.discoveries++
+	if req.QueueUid != r.ready.QueueUid {
+		return nil, ErrInvalidArgument
+	}
+	return r.ready, nil
+}
+
+func (r *partialRouteRPC) Claim(_ context.Context, req *apiv1.ClaimRequest) (*apiv1.ClaimResponse, error) {
+	r.calls++
+	r.recovered = req.Target.PartitionUid == "partition-1"
+	if r.recovered || r.calls >= 4 {
+		r.cancel()
+	}
+	return &apiv1.ClaimResponse{Result: &apiv1.OperationResult{Code: apiv1.ResultCode_RESULT_CODE_EMPTY, Target: req.Target}}, nil
+}
+
+func TestConsumerRediscoversOneUnavailablePartition(t *testing.T) {
+	cfg := testConfig()
+	cfg.ClusterUID = "discovery-cluster"
+	cfg.ClaimSlots = 1
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	node := queueDiscoveryNode{nodeUID: "a", admin: cfg.Seeds[0].Admin, client: cfg.Seeds[0].Client}
+	nodes := []queueDiscoveryNode{node}
+	q, err := queueDescriptionFromProto(queueDiscoveryResponse(node, nodes, map[uint32]queueDiscoveryNode{0: node}, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := c.queueCache(q.QueueUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.StoreIfNewer(q); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rpc := &partialRouteRPC{cancel: cancel, ready: queueDiscoveryResponse(node, nodes, map[uint32]queueDiscoveryNode{0: node, 1: node}, 2)}
+	c.rpc = rpc
+	if err := c.Consumer().Run(ctx, QueueRef{Name: q.Name}, func(context.Context, *Delivery) error { return nil }); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if !rpc.recovered || rpc.discoveries != 1 {
+		t.Fatalf("应按队列 UID 刷新一次并轮询恢复的分区，发现 %d 次，恢复 %v", rpc.discoveries, rpc.recovered)
+	}
+	if len(c.consumers) != 0 {
+		t.Fatal("Run 返回后仍占用消费者名额")
+	}
+}
+
 type reviewClaimWaitRPC struct {
 	recordingRPC
 	partitions []string

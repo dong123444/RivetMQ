@@ -43,6 +43,29 @@ func TestConsumerCloseDeadlineRetainsLiveHandlerPermit(t *testing.T) {
 	}
 }
 
+func TestConsumerCloseReleasesClientHandle(t *testing.T) {
+	c, err := New(testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	for i := 1; i <= maxConsumerHandles+1; i++ {
+		consumer := c.Consumer()
+		if consumer.closed {
+			t.Fatalf("第%d个consumer被错误限流", i)
+		}
+		if err := consumer.Close(context.Background()); err != nil {
+			t.Fatalf("第%d次Close失败: %v", i, err)
+		}
+	}
+	if err := c.Consumer().Run(context.Background(), QueueRef{}, func(context.Context, *Delivery) error { return nil }); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("队列发现应因缺少标识失败，实际为 %v", err)
+	}
+	if len(c.consumers) != 0 {
+		t.Fatalf("关闭或发现失败后仍保留消费者句柄 %d 个", len(c.consumers))
+	}
+}
+
 func TestConsumerCloseWaitsForLiveHandlerUntilDeadline(t *testing.T) {
 	c := &Consumer{client: &Client{config: testConfig()}, active: map[*Delivery]struct{}{}}
 	c.acquireExecution()
@@ -260,6 +283,12 @@ func TestConsumerRunCloseRetainsPermitForHandlerIgnoringCancellation(t *testing.
 	consumer.mu.Unlock()
 	if executions != 1 {
 		t.Fatalf("Close released real execution permit before handler exit: %d", executions)
+	}
+	c.mu.Lock()
+	_, tracked := c.consumers[consumer]
+	c.mu.Unlock()
+	if !tracked {
+		t.Error("处理函数退出前，超时的 Close 提前释放了消费者名额")
 	}
 	close(rpc.releaseHandler)
 	select {

@@ -23,17 +23,19 @@ var errClaimLimited = errors.New("client: broker 领取容量不足")
 type Handler func(context.Context, *Delivery) error
 
 type Consumer struct {
-	client     *Client
-	mu         sync.Mutex
-	closed     bool
-	running    bool
-	runCancel  context.CancelFunc
-	done       chan struct{}
-	changed    chan struct{}
-	executions int
-	claimStart atomic.Uint64
-	active     map[*Delivery]struct{}
-	handlerWG  sync.WaitGroup
+	client      *Client
+	mu          sync.Mutex
+	closed      bool
+	running     bool
+	runCancel   context.CancelFunc
+	done        chan struct{}
+	changed     chan struct{}
+	executions  int
+	claimStart  atomic.Uint64
+	refreshMu   sync.Mutex
+	nextRefresh time.Time
+	active      map[*Delivery]struct{}
+	handlerWG   sync.WaitGroup
 }
 
 func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) error {
@@ -50,9 +52,10 @@ func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) err
 	runCtx, cancel := context.WithCancel(ctx)
 	c.runCancel = cancel
 	c.mu.Unlock()
+	defer cancel()
+	defer c.client.unregisterConsumer(c)
 	queueDescription, err := c.client.queueDescription(runCtx, queue)
 	if err != nil {
-		cancel()
 		c.mu.Lock()
 		c.running = false
 		c.closed = true
@@ -69,7 +72,7 @@ func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) err
 		go func() {
 			defer workers.Done()
 			defer c.client.releaseClaimSlot()
-			c.claimWorker(runCtx, queue, handler)
+			c.claimWorker(runCtx, QueueRef{UID: queueDescription.QueueUID}, handler)
 		}()
 	}
 	go func() {
@@ -90,7 +93,6 @@ func (c *Consumer) Run(ctx context.Context, queue QueueRef, handler Handler) err
 		close(c.done)
 		c.mu.Unlock()
 	}()
-	_ = queueDescription
 	<-c.done
 	if err := ctx.Err(); err != nil {
 		return err
@@ -181,9 +183,28 @@ func (c *Consumer) claimWorker(ctx context.Context, ref QueueRef, handler Handle
 		}
 		if !handedOff {
 			c.releaseExecution()
+		}
+		if len(ready) < len(q.Partitions) {
+			c.refreshPartialRoute(ctx, ref)
+		}
+		if !handedOff {
 			_ = sleepContext(ctx, 50*time.Millisecond)
 		}
 	}
+}
+
+// 其他分区持续可用时也要重新发现缺失的分区。每个消费者只让一个工作槽刷新，
+// 其余工作槽继续领取，刷新失败时保留可用路由并在下一轮间隔后重试。
+func (c *Consumer) refreshPartialRoute(ctx context.Context, ref QueueRef) {
+	if !c.refreshMu.TryLock() {
+		return
+	}
+	defer c.refreshMu.Unlock()
+	if ctx.Err() != nil || time.Now().Before(c.nextRefresh) {
+		return
+	}
+	_, _ = c.client.refreshQueue(ctx, ref)
+	c.nextRefresh = time.Now().Add(time.Second)
 }
 
 func isClaimOutcomeUnknown(err error) bool {
@@ -208,26 +229,23 @@ func (c *Consumer) claimOne(ctx context.Context, q QueueDescription, route Parti
 		}
 		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
 	}
-	if response.GetResult() == nil || !sameTarget(targetFromProto(response.GetResult().GetTarget()), target) {
+	result := response.GetResult()
+	if result == nil || !sameTarget(targetFromProto(result.GetTarget()), target) || response.GetRequiredBytes() != 0 {
 		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
 	}
-	if response.GetResult().GetCode() == apiv1.ResultCode_RESULT_CODE_NOT_LEADER {
+	if result.GetCode() == apiv1.ResultCode_RESULT_CODE_NOT_LEADER && len(response.GetDeliveries()) == 0 && result.GetAppliedPosition() == nil {
 		return nil, false, ErrNotLeader
 	}
-	if response.GetResult().GetCode() == apiv1.ResultCode_RESULT_CODE_OUTCOME_UNKNOWN || response.GetResult().GetCode() == apiv1.ResultCode_RESULT_CODE_UNSPECIFIED {
-		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
-	}
-	if response.GetResult().GetCode() == apiv1.ResultCode_RESULT_CODE_EMPTY && len(response.GetDeliveries()) == 0 {
+	if result.GetCode() == apiv1.ResultCode_RESULT_CODE_EMPTY && len(response.GetDeliveries()) == 0 && result.GetAppliedPosition() == nil {
 		return nil, true, nil
 	}
-	if len(response.GetDeliveries()) == 0 {
-		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
-	}
-	if len(response.GetDeliveries()) != 1 {
+	// 领取不允许重放，只有明确应用且包含唯一有效租约的回执可以交给处理函数。
+	if result.GetCode() != apiv1.ResultCode_RESULT_CODE_APPLIED || result.GetAppliedPosition().GetIndex() == 0 || len(response.GetDeliveries()) != 1 {
 		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
 	}
 	wire := response.GetDeliveries()[0]
-	if wire == nil || len(wire.GetRawToken()) != 32 || wire.GetLeaseRevision() == 0 || wire.GetLeaseDurationNanos() == 0 || wire.GetEntryId() == nil || wire.GetEntryId().GetPosition() == nil || wire.GetEntryId().GetPartitionUid() != route.PartitionUID {
+	if len(wire.GetRawToken()) != 32 || wire.GetLeaseRevision() != 1 || time.Duration(wire.GetLeaseDurationNanos()) <= 0 ||
+		wire.GetDeliveryCount() == 0 || wire.GetEntryId().GetPosition().GetIndex() == 0 || wire.GetEntryId().GetPartitionUid() != route.PartitionUID {
 		return nil, false, &OutcomeError{Outcome: OutcomeUnknown}
 	}
 	message, err := messageFromProto(wire.GetEnvelope())
@@ -335,10 +353,10 @@ func (c *Consumer) Close(ctx context.Context) error {
 		running := c.running
 		c.mu.Unlock()
 		if idle && !running {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if c.client != nil {
+				c.client.unregisterConsumer(c)
 			}
-			return nil
+			return ctx.Err()
 		}
 		if done != nil && running {
 			select {
@@ -375,6 +393,12 @@ func (c *Consumer) stop() {
 	for d := range c.active {
 		d.cancelHandler()
 	}
+	c.mu.Unlock()
+}
+
+func (c *Client) unregisterConsumer(consumer *Consumer) {
+	c.mu.Lock()
+	delete(c.consumers, consumer)
 	c.mu.Unlock()
 }
 

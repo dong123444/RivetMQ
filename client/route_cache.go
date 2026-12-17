@@ -121,6 +121,8 @@ func preserveOlderLeaders(old QueueDescription, next *QueueDescription) {
 		next.Partitions[i].LeaderAdminEndpoint = previous.LeaderAdminEndpoint
 		next.Partitions[i].LeaderNodeUID = previous.LeaderNodeUID
 		next.Partitions[i].LeaderTerm = previous.LeaderTerm
+		// 保留较高任期的主节点时，不能用低任期的就绪状态激活它。
+		next.Partitions[i].Ready = p.Ready && previous.Ready
 	}
 }
 

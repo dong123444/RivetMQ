@@ -236,6 +236,9 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 			if !route.Ready {
 				for _, original := range originalIndices {
 					results[original] = PublishItemResult{InputIndex: original, Result: Result{Outcome: OutcomeKnownRejected, Target: target}, Err: ErrNotLeader}
+					if attempt == 0 {
+						retry = append(retry, original)
+					}
 				}
 				continue
 			}
@@ -267,17 +270,21 @@ func (p *Producer) publishBatch(ctx context.Context, ref QueueRef, messages []Me
 			for j, op := range response.GetResults() {
 				original := originalIndices[j]
 				item := resultFromOperation(target, op)
+				// 未接纳的 NOT_LEADER 只能包含目标和错误码，不能同时声称已经应用。
+				if item.Code == apiv1.ResultCode_RESULT_CODE_NOT_LEADER && !proto.Equal(op, &apiv1.OperationResult{Code: item.Code, Target: op.GetTarget()}) {
+					item = Result{Outcome: OutcomeUnknown, Target: target}
+				}
 				if item.Outcome == OutcomeKnownApplied && item.Entry.Position != item.Position {
 					item = Result{Outcome: OutcomeUnknown, Code: item.Code, Target: target}
 				}
 				results[original] = PublishItemResult{InputIndex: original, Result: item, Err: resultError(item)}
-				if attempt == 0 && op != nil && op.GetCode() == apiv1.ResultCode_RESULT_CODE_NOT_LEADER && sameTarget(targetFromProto(op.GetTarget()), target) {
+				if attempt == 0 && item.Outcome == OutcomeKnownRejected && item.Code == apiv1.ResultCode_RESULT_CODE_NOT_LEADER {
 					retry = append(retry, original)
 				}
 			}
 		}
 		if attempt == 0 && len(retry) > 0 {
-			refreshed, refreshErr := p.client.refreshQueue(ctx, ref)
+			refreshed, refreshErr := p.client.refreshQueue(ctx, QueueRef{UID: description.QueueUID})
 			if refreshErr == nil {
 				description = refreshed
 				originals = retry
