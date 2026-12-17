@@ -33,6 +33,7 @@ const (
 	snapshotRepositoryMinBodyBytes   = uint64(92)
 	snapshotRepositoryMaxBodyBytes   = uint64(1 << 40)
 	snapshotRepositoryMaxGenerations = 1024
+	snapshotSegmentDirLimit          = 65536
 )
 
 type SnapshotRepositoryLimits struct {
@@ -323,18 +324,19 @@ func ensureSnapshotDir(path string) error {
 	return errors.Join(syncErr, closeErr)
 }
 
+func (r *SnapshotRepository) snapshotDirLimit(dir string) int {
+	// 流接收会为每个正文段保留一个暂存文件，断流后仍需能够盘点并重开仓库。
+	if dir == r.bodies || dir == r.staging {
+		return snapshotSegmentDirLimit
+	}
+	return r.limits.MaxGenerations*2 + 32
+}
+
 func (r *SnapshotRepository) inventory(ctx context.Context, opening bool) error {
 	manifestCount, stateCount := 0, 0
 	var bodyBytes uint64
 	for dir, kind := range map[string]string{r.states: "state", r.manifests: "manifest", r.bodies: "body", r.staging: "staging"} {
-		bound := r.limits.MaxGenerations*2 + 32
-		if kind == "body" {
-			bound = 65536
-		}
-		if kind == "staging" {
-			bound = 256
-		}
-		entries, err := readSnapshotDir(dir, bound, r.closeFile)
+		entries, err := readSnapshotDir(dir, r.snapshotDirLimit(dir), r.closeFile)
 		if err != nil {
 			return err
 		}
@@ -482,7 +484,7 @@ func (r *SnapshotRepository) candidates(ctx context.Context) ([]SnapshotCandidat
 	if err := r.inventory(ctx, false); err != nil {
 		return nil, err
 	}
-	entries, err := readSnapshotDir(r.manifests, r.limits.MaxGenerations*2+32, r.closeFile)
+	entries, err := readSnapshotDir(r.manifests, r.snapshotDirLimit(r.manifests), r.closeFile)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +540,7 @@ func (r *SnapshotRepository) InventoryBodies(ctx context.Context) (out []Snapsho
 	if err = r.inventory(ctx, false); err != nil {
 		return nil, err
 	}
-	entries, err := readSnapshotDir(r.bodies, 65536, r.closeFile)
+	entries, err := readSnapshotDir(r.bodies, r.snapshotDirLimit(r.bodies), r.closeFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1052,9 +1054,13 @@ func snapshotRepositoryBodyBudget(l SnapshotRepositoryLimits, bodies []SnapshotB
 // 仓库共享写锁内为本次新增state/manifest预留预算，拒绝必须发生在任何规范文件写入前。
 func (r *SnapshotRepository) validateAdditionalGenerationBudget(ctx context.Context) error {
 	for _, dir := range []string{r.states, r.manifests} {
-		entries, err := readSnapshotDir(dir, r.limits.MaxGenerations*2+32, r.closeFile)
+		entries, err := readSnapshotDir(dir, r.snapshotDirLimit(dir), r.closeFile)
 		if err != nil {
 			return err
+		}
+		// 状态候选在原目录改名，清单则需新建一个目录项，临时文件也占用名额。
+		if dir == r.manifests && len(entries) >= r.snapshotDirLimit(dir) {
+			return ErrSnapshotRepositoryLimit
 		}
 		count := 0
 		for _, entry := range entries {
@@ -1075,7 +1081,7 @@ func (r *SnapshotRepository) validateAdditionalGenerationBudget(ctx context.Cont
 }
 
 func (r *SnapshotRepository) validateAdditionalBodyBudget(ctx context.Context, bodies []SnapshotBody) error {
-	entries, err := readSnapshotDir(r.bodies, 65536, r.closeFile)
+	entries, err := readSnapshotDir(r.bodies, r.snapshotDirLimit(r.bodies), r.closeFile)
 	if err != nil {
 		return err
 	}
@@ -1097,6 +1103,7 @@ func (r *SnapshotRepository) validateAdditionalBodyBudget(ctx context.Context, b
 		}
 		total += uint64(info.Size())
 	}
+	remaining := r.snapshotDirLimit(r.bodies) - len(entries)
 	for _, body := range bodies {
 		path := r.BodyPath(body.SegmentID)
 		if _, err := os.Lstat(path); err == nil {
@@ -1104,9 +1111,10 @@ func (r *SnapshotRepository) validateAdditionalBodyBudget(ctx context.Context, b
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(ErrSnapshotRepositoryIO, err)
 		}
-		if total > r.limits.MaxBodyBytes || body.Size > r.limits.MaxBodyBytes-total {
+		if remaining <= 0 || total > r.limits.MaxBodyBytes || body.Size > r.limits.MaxBodyBytes-total {
 			return ErrSnapshotRepositoryLimit
 		}
+		remaining--
 		total += body.Size
 	}
 	return nil

@@ -47,7 +47,7 @@ func (r *SnapshotRepository) ResumeRetirements(ctx context.Context, current walp
 			retErr = errors.Join(retErr, lease.Close())
 		}
 	}()
-	entries, err := readSnapshotDir(r.manifests, r.limits.MaxGenerations*2+32, r.closeFile)
+	entries, err := readSnapshotDir(r.manifests, r.snapshotDirLimit(r.manifests), r.closeFile)
 	if err != nil {
 		return err
 	}
@@ -219,6 +219,9 @@ func (r *SnapshotRepository) RetireGeneration(ctx context.Context, manifest Snap
 	}
 	liveManifest := filepath.Join(r.manifests, oldKey+".manifest")
 	retiredManifest := filepath.Join(r.manifests, retiredManifestPrefix+oldKey+".manifest")
+	// 从读取清单到执行删除使用同一把锁，避免并发发布或重放替换校验过的文件。
+	r.directory.snapshotMu.Lock()
+	defer r.directory.snapshotMu.Unlock()
 	liveExists, err := snapshotPathExists(liveManifest)
 	if err != nil {
 		return retireError(err)
@@ -231,7 +234,27 @@ func (r *SnapshotRepository) RetireGeneration(ctx context.Context, manifest Snap
 	if err := r.verifyRetirementAnchor(ctx, anchor); err != nil {
 		return err
 	}
-	// live候选存在时再完整验证候选自身；已提交（仅retired存在）的重放路径不重复读取已退休候选。
+	// 索引与任期并不包含代号。重放时只能依据磁盘上的清单选择待删除的状态文件。
+	if retiredExists {
+		data, err := readSnapshotBounded(retiredManifest, snapshotHeaderBytes+snapshotMaxPayload, r.closeFile)
+		if err != nil {
+			return retireError(err)
+		}
+		stored, err := DecodeSnapshotManifest(data)
+		if err != nil || !snapshotManifestsEqual(stored, canonical) {
+			return errors.Join(ErrSnapshotConflict, err)
+		}
+	} else if !liveExists {
+		// 正常完成时先删除状态，最后撤销退休标记。无清单的遗留状态不能推断归属。
+		exists, err := snapshotPathExists(r.StatePath(canonical.Generation))
+		if err != nil {
+			return retireError(err)
+		}
+		if exists {
+			return ErrSnapshotConflict
+		}
+		return ctx.Err()
+	}
 	if liveExists {
 		if _, err := r.ReadGeneration(ctx, canonical); err != nil {
 			return err
@@ -272,14 +295,16 @@ func defaultSnapshotRetirementOps(r *SnapshotRepository) snapshotRetirementOps {
 
 // retireGenerationFiles执行真实退休管线：survivor耐久屏障→候选manifest原子rename到.retired→
 // 耐久删除候选state→按存活manifest集合删除孤儿body→清理.retired残留→目录fsync。
-// 全程持有directory.snapshotMu与publish/receive串行；仅当候选live存在时执行rename提交。
+// 调用方持有directory.snapshotMu与publish/receive串行；仅当候选live存在时执行rename提交。
 func (r *SnapshotRepository) retireGenerationFiles(ctx context.Context, ops snapshotRetirementOps, canonical SnapshotManifest, liveManifest, retiredManifest string, liveExists, retiredExists bool) error {
 	if r.directory == nil {
 		return ErrSnapshotRetirementArgument
 	}
-	r.directory.snapshotMu.Lock()
-	defer r.directory.snapshotMu.Unlock()
-
+	// 在改名前完成可能耗时的盘点，改名提交后紧接着删除旧状态。
+	survivors, err := r.survivingBodySegments(ctx, liveManifest, canonical.Generation)
+	if err != nil {
+		return err
+	}
 	if liveExists {
 		// 提交点前对survivor所在目录做耐久屏障，确保锚点manifest/state在删除旧代前已落盘。
 		if err := retireError(ops.fsync(r.manifests)); err != nil {
@@ -294,14 +319,7 @@ func (r *SnapshotRepository) retireGenerationFiles(ctx context.Context, ops snap
 		retiredExists = true
 	}
 
-	// 耐久删除候选state（幂等：ENOENT视为成功）。
 	if err := retireError(ops.remove(r.StatePath(canonical.Generation))); err != nil {
-		return err
-	}
-
-	// 枚举全部存活manifest（candidates跳过.retired-/.tmp-）的SegmentID集合，作为孤儿判定基准。
-	survivors, err := r.survivingBodySegments(ctx)
-	if err != nil {
 		return err
 	}
 
@@ -366,19 +384,25 @@ func (r *SnapshotRepository) durableRetireManifest(ctx context.Context, src, dst
 
 // survivingBodySegments读取全部存活manifest，汇总其引用的正文段集合。
 // 复用candidates的规范语义（跳过.retired-/.tmp-、校验key/scope）但不逐段打开正文。
-func (r *SnapshotRepository) survivingBodySegments(ctx context.Context) (map[[16]byte]struct{}, error) {
+func (r *SnapshotRepository) survivingBodySegments(ctx context.Context, liveManifest string, retiring [16]byte) (map[[16]byte]struct{}, error) {
 	candidates, err := r.candidates(ctx)
 	if err != nil {
 		return nil, retireError(err)
 	}
 	set := make(map[[16]byte]struct{})
 	for _, candidate := range candidates {
+		if filepath.Join(r.manifests, candidate.LookupKey+".manifest") == liveManifest {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		m, decodeErr := DecodeSnapshotManifest(candidate.Manifest)
 		if decodeErr != nil {
 			return nil, retireError(errors.Join(ErrSnapshotRepositoryFormat, decodeErr))
+		}
+		if m.Generation == retiring {
+			return nil, retireError(ErrSnapshotConflict)
 		}
 		for _, body := range m.Bodies {
 			set[body.SegmentID] = struct{}{}
@@ -389,7 +413,7 @@ func (r *SnapshotRepository) survivingBodySegments(ctx context.Context) (map[[16
 
 // removeOrphanBodies删除仓库正文目录中不被任何存活manifest引用的段；非法命名一律保留。
 func (r *SnapshotRepository) removeOrphanBodies(ctx context.Context, remove func(string) error, survivors map[[16]byte]struct{}) error {
-	entries, err := readSnapshotDir(r.bodies, 65536, r.closeFile)
+	entries, err := readSnapshotDir(r.bodies, r.snapshotDirLimit(r.bodies), r.closeFile)
 	if err != nil {
 		return retireError(err)
 	}

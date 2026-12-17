@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -116,6 +117,73 @@ func TestSnapshotStreamReceiveRejectsSequenceAndRetainsFailedTemps(t *testing.T)
 	}
 	if err = targetRepo.inventory(context.Background(), false); err != nil {
 		t.Fatalf("保留的.tmp-诊断物料应仍可盘点: %v", err)
+	}
+}
+
+func TestSnapshotStreamInterruptedTransferKeepsRepositoryOpenable(t *testing.T) {
+	_, src := snapshotRepositoryOpenTest(t, "C:")
+	dir, repo := snapshotRepositoryOpenTest(t, "D:")
+	f, _, manifest, candidate := snapshotRepositoryCandidateTest(t, src)
+	defer func() { _ = f.s.Close(); _ = f.body.Close() }()
+	for i := range 256 {
+		if err := os.WriteFile(filepath.Join(repo.staging, fmt.Sprintf(".tmp-prior-%d", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	if _, err := repo.ReceiveStream(ctx, manifest, &countingSnapshotChunks{}); err == nil {
+		t.Fatal("意外接受提前结束的流")
+	}
+	entries, err := os.ReadDir(repo.staging)
+	if err != nil || len(entries) <= 256 {
+		t.Fatalf("未保留中断流的正文临时文件，实际 %d 项 %v", len(entries), err)
+	}
+	reopened, err := OpenSnapshotRepository(dir, repo.limits)
+	if err != nil {
+		t.Fatalf("中断流阻断快照仓库重开 %v", err)
+	}
+	if _, err := reopened.ReceiveStream(ctx, manifest, snapshotChunksFromFixture(t, manifest, candidate, f.body.dir)); err != nil {
+		t.Fatalf("重新接收快照失败 %v", err)
+	}
+}
+
+func TestSnapshotStreamRefusesBeforeExhaustingStateDirectory(t *testing.T) {
+	_, src := snapshotRepositoryOpenTest(t, "C:")
+	dir, repo := snapshotRepositoryOpenTest(t, "D:")
+	f, _, manifest, _ := snapshotRepositoryCandidateTest(t, src)
+	defer func() { _ = f.s.Close(); _ = f.body.Close() }()
+	for i := range repo.limits.MaxGenerations*2 + 32 {
+		if err := os.WriteFile(filepath.Join(repo.states, fmt.Sprintf(".tmp-prior-%d", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := repo.ReceiveStream(context.Background(), manifest, &countingSnapshotChunks{}); !errors.Is(err, ErrSnapshotRepositoryLimit) {
+		t.Errorf("状态目录已满，预期创建前拒绝，实际为 %v", err)
+	}
+	if _, err := OpenSnapshotRepository(dir, repo.limits); err != nil {
+		t.Fatalf("超限接收破坏仓库重开 %v", err)
+	}
+}
+
+func TestSnapshotStreamRefusesFullManifestDirectoryBeforePublish(t *testing.T) {
+	_, src := snapshotRepositoryOpenTest(t, "C:")
+	dir, repo := snapshotRepositoryOpenTest(t, "D:")
+	f, _, manifest, candidate := snapshotRepositoryCandidateTest(t, src)
+	defer func() { _ = f.s.Close(); _ = f.body.Close() }()
+	for i := range repo.snapshotDirLimit(repo.manifests) {
+		if err := os.WriteFile(filepath.Join(repo.manifests, fmt.Sprintf(".tmp-prior-%d", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := snapshotChunksFromFixture(t, manifest, candidate, f.body.dir)
+	if _, err := repo.ReceiveStream(context.Background(), manifest, source); !errors.Is(err, ErrSnapshotRepositoryLimit) {
+		t.Fatalf("清单目录已满，预期发布前拒绝，实际为 %v", err)
+	}
+	if _, err := OpenSnapshotRepository(dir, repo.limits); err != nil {
+		t.Fatalf("超限发布破坏仓库重开 %v", err)
+	}
+	if snapshotTestPathExists(t, repo.StatePath(manifest.Generation)) || snapshotTestPathExists(t, repo.BodyPath(manifest.Bodies[0].SegmentID)) {
+		t.Fatal("清单目录超限时已经发布状态或正文")
 	}
 }
 

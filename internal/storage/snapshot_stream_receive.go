@@ -254,7 +254,7 @@ func reserveSnapshotStream(repo *SnapshotRepository, budget *snapshotStreamBudge
 func retainedSnapshotTemps(repo *SnapshotRepository) (uint64, error) {
 	var total uint64
 	for _, dir := range []string{repo.states, repo.manifests, repo.bodies, repo.staging} {
-		entries, err := readSnapshotDir(dir, 65536, repo.closeFile)
+		entries, err := readSnapshotDir(dir, repo.snapshotDirLimit(dir), repo.closeFile)
 		if err != nil {
 			return 0, err
 		}
@@ -322,6 +322,22 @@ func validateStreamManifestBounds(r *SnapshotRepository, m SnapshotManifest) err
 }
 
 func createStreamTempFiles(ctx context.Context, repo *SnapshotRepository, m SnapshotManifest) ([]streamReceiveFile, error) {
+	// 并发流不能同时使用同一批剩余目录项。只串行化建档，不在接收数据时持锁。
+	repo.directory.snapshotMu.Lock()
+	defer repo.directory.snapshotMu.Unlock()
+	for dir, needed := range map[string]int{repo.states: 1, repo.staging: len(m.Bodies)} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		limit := repo.snapshotDirLimit(dir)
+		entries, err := readSnapshotDir(dir, limit, repo.closeFile)
+		if err != nil {
+			return nil, err
+		}
+		if needed > limit-len(entries) {
+			return nil, ErrSnapshotRepositoryLimit
+		}
+	}
 	var streamID [16]byte
 	if _, err := rand.Read(streamID[:]); err != nil {
 		return nil, err

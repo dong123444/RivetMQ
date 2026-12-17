@@ -278,6 +278,42 @@ func freshRetirementGenerations(t *testing.T) (*SnapshotRepository, SnapshotMani
 	return r, published, current
 }
 
+func TestSnapshotRetirementReplayCannotRemoveAnotherGeneration(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		name := "已完成"
+		if marked {
+			name = "已改名"
+		}
+		t.Run(name, func(t *testing.T) {
+			r, old, current := freshRetirementGenerations(t)
+			ctx := context.Background()
+			if marked {
+				if err := os.Rename(testManifestPath(r, old), testRetiredManifestPath(r, old)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := r.RetireGeneration(ctx, old, snapshotMarker(current)); err != nil {
+				t.Fatal(err)
+			}
+			// 保留旧索引，却误传了恢复锚点的代号与状态描述。
+			wrong := old
+			wrong.Generation, wrong.State = current.Generation, current.State
+			err := r.RetireGeneration(ctx, wrong, snapshotMarker(current))
+			if !errors.Is(err, ErrSnapshotConflict) {
+				t.Errorf("不匹配的重放应拒绝，实际为 %v", err)
+			}
+			if _, err := r.ReadGeneration(ctx, current); err != nil {
+				t.Fatalf("重放破坏了当前恢复锚点 %v", err)
+			}
+			if marked && (!snapshotTestPathExists(t, testRetiredManifestPath(r, old)) || !snapshotTestPathExists(t, r.StatePath(old.Generation))) {
+				t.Fatal("拒绝错误重放时丢失了旧代的恢复材料")
+			}
+			if err := r.RetireGeneration(ctx, old, snapshotMarker(current)); err != nil {
+				t.Fatalf("合法重放失败 %v", err)
+			}
+		})
+	}
+}
+
 func TestSnapshotRetirementResidueCleanupReplay(t *testing.T) {
 	r, published, current := freshRetirementGenerations(t)
 	// 模拟崩溃：候选manifest已rename到.retired-，但state与残留尚未清理。
@@ -375,13 +411,16 @@ func TestSnapshotRetirementCrashInjection(t *testing.T) {
 	// 目录耐久屏障失败：退休不得报成功。
 	t.Run("fsync", func(t *testing.T) {
 		r, published, _ := freshRetirementGenerations(t)
+		if err := os.Rename(testManifestPath(r, published), testRetiredManifestPath(r, published)); err != nil {
+			t.Fatal(err)
+		}
 		ops := snapshotRetirementOps{
 			rename: func(context.Context, string, string) error { t.Error("已提交重放不应rename"); return injected },
 			remove: func(string) error { return nil },
 			fsync:  func(string) error { return injected },
 		}
 		err := r.retireGenerationFiles(context.Background(), ops, published, testManifestPath(r, published), testRetiredManifestPath(r, published), false, true)
-		if !wrapped(err) {
+		if !wrapped(err) || !errors.Is(err, injected) {
 			t.Fatalf("fsync注入未包装: %v", err)
 		}
 	})
