@@ -323,24 +323,28 @@ func TestSnapshotTransferCatchesUpLaggingRF3ReplicaWithReadableBodies(t *testing
 	h.setLink(leader.identity.ReplicaID, lagging, true)
 	h.setLink(lagging, leader.identity.ReplicaID, true)
 	post := commit(runnerPublish())
+	// 在途的正文读取会使副本拒绝 MsgSnap，等传输成功且快照后的日志已应用再读正文。
+	target := post.EntryID.Position.Index
 	deadline := time.Now().Add(5 * time.Second)
-	var transferErr error
 	transferred := false
-	for time.Now().Before(deadline) {
+	for {
 		h.pump(t)
 		select {
-		case transferErr = <-transferDone:
+		case transferErr := <-transferDone:
+			if transferErr != nil {
+				t.Fatalf("落后副本接收快照失败: %v", transferErr)
+			}
 			transferred = true
 		default:
 		}
-		body, readErr := h.nodes[lagging].ReadBody(h.ctx, stale.EntryID)
-		if transferred && transferErr == nil && readErr == nil && string(body) == "abc" {
+		applied := oldRunner.Status().Applied
+		if transferred && applied >= target {
 			break
 		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("落后副本追赶超时: transferred=%v applied=%d target=%d", transferred, applied, target)
+		}
 		time.Sleep(5 * time.Millisecond)
-	}
-	if !transferred || transferErr != nil {
-		t.Fatalf("真实snapshot generation传输未完成: done=%v err=%v", transferred, transferErr)
 	}
 	select {
 	case <-oldBuild.done:
